@@ -1,16 +1,25 @@
-# Configurations (configs)
-**The "Brain" of the Framework**
+# Configurations (`configs/`)
 
-## Purpose
-This directory contains all hyperparameter definitions, model specifications, and environment settings using Hydra.
+Modular [Hydra](https://hydra.cc/) YAML configurations controlling datasets, transforms, models, training, callbacks, and logging.
 
-## Vertical Structure
-Configuration files are organized hierarchically:
-1.  **Topic** (e.g., `rtf_estimation`)
-2.  **Subtopic** (e.g., `journal1_ebop`)
-3.  **Experiment** (The actual .yaml file, e.g., `best_model.yaml`)
+## Directory Structure
+
+- **`default.yaml`**: Root configuration composing defaults and defining output paths (`outputs/${task}/${experiment_name}/...`).
+- **`task/`**: Top-level task presets (`source_counting.yaml`, `rtf_estimation.yaml`).
+- **`transform/`**: Global causal STFT parameters (`default.yaml`: 16 kHz, 25 ms Hann window, 10 ms shift).
+- **`dataset/`**: Shared defaults (`base_dataset.yaml`, `base_simulated_dataset.yaml`, `base_pra_anf.yaml`) and concrete corpora (`ami.yaml`, `brudex.yaml`, `pra_anf_circ_8ch.yaml`, `pra_anf_rand_8ch.yaml`, `pra_anf_rand_3-8ch.yaml`).
+- **`model/`**:
+  - `osc.yaml` / `osc_fusion.yaml`: Online Source Counting (`OSCmodule`) single-stream and dual-stream spectral+spatial fusion configs.
+  - `rtf.yaml`: RTF estimation (`RTFmodule`) config.
+  - `feature_extractor/`: Modular feature extractor configs (see `model/feature_extractor/README.md`).
+  - `source_count_estimator/`: Estimator backbones (`transformer.yaml`, `transformer_fusion.yaml`, `gru.yaml`).
+- **`trainer/`**, **`callbacks/`**, **`logger/`**: PyTorch Lightning `Trainer`, checkpoint/early-stopping/profiling callbacks, and `WandbLogger` (whose `name` auto-resolves via `${run_name:${dataset},${model}}`).
+- **`experiment/`**: Reusable experiment override presets (`J3_pra_anf.yaml`, `J3_brudex.yaml`).
 
 ## Usage
-These files define **WHAT** to run.
-Pass these to the main runner:
-`python -m muse_toolbox.main experiment=topic/subtopic/experiment_name`
+
+Pass overrides to `scripts/main.py`:
+```bash
+python scripts/main.py dataset=ami dataset.only_8ch_circular=true model=osc
+python scripts/main.py dataset=ami dataset.only_8ch_circular=true model=osc_fusion model.source_count_estimator.fusion_mode=film
+```

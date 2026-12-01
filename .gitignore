@@ -76,13 +76,18 @@ wheels/
 ehthumbs.db
 Thumbs.db
 
-# Testing and profiling
+# Testing, linting, and profiling
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 htmlcov/
 .coverage
 .tox/
 docs/_build/
-src/muse_toolbox/pipelines/__pycache__/__init__.cpython-312.pyc
+
+# Security / local scratch artifacts
+*cookies*.txt
+config_dump.txt
 
 # LaTeX auxiliary files
 *.aux

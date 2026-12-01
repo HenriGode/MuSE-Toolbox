@@ -20,26 +20,11 @@ from omegaconf import DictConfig, OmegaConf
 
 from muse_toolbox.pipelines.source_counting_pipeline import run_source_counting_pipeline
 from muse_toolbox.pipelines.rtf_estimation_pipeline import run_rtf_estimation_pipeline
+from muse_toolbox.utils.format_utils import register_hydra_resolvers, target_to_name
 
 log = logging.getLogger(__name__)
 
-
-
-def target_to_name(target_str: str) -> str:
-    """Safely extracts a readable model name from its Hydra _target_ string.
-    This avoids the 'hydra:runtime.choices' bug on HPC/Submitit worker nodes,
-    as it directly reads from the resolved config dictionary."""
-    if not target_str:
-        return "unknown"
-    name = target_str.split('.')[-1].lower()
-    name = name.replace("_feature_extractor", "")
-    name = name.replace("channelcombinator", "")
-    name = name.replace("estimator", "")
-    if name.startswith("selfattention"):
-        return "self_attention"
-    return name
-
-OmegaConf.register_new_resolver("tname", target_to_name, replace=True)
+register_hydra_resolvers()
 
 @hydra.main(version_base=None, config_path="../configs", config_name="default")
 def main(cfg: DictConfig) -> None:

@@ -982,8 +982,12 @@ def test_additive_170_epoch_and_length_weighted_aug(tmp_path: Path) -> None:
             {"meeting_id": key.split("_")[0], "array_id": "Array1", "sampling_frequency": fs},
             split_dir / f"{key}_meta.pt",
         )
+    from muse_toolbox.data.components.dynamic_chunk_dataset import (
+        get_single_speaker_index_filename,
+    )
+
     np.save(
-        tmp_path / f"single_speaker_index_{fs}Hz.npy",
+        tmp_path / get_single_speaker_index_filename(fs, int(2.0 * fs), int(1.0 * fs)),
         np.array(["LONG_Array1_0", "SHORT_Array1_0"], dtype=str),
     )
 
@@ -1020,6 +1024,31 @@ def test_additive_170_epoch_and_length_weighted_aug(tmp_path: Path) -> None:
         if "LONG_" in rec_id:
             long_hits += 1
     assert long_hits > 40, f"Expected length-weighted LONG > 40/60, got {long_hits}"
+
+    # Switching to a different chunk/hop setting uses a distinct index filename and auto-builds from *_sad.npy
+    ds_other = DynamicChunkDataset(
+        data_dir=split_dir,
+        split="train",
+        chunk_length_s=3.0,
+        min_context_s=1.0,
+        train_items_per_epoch=4,
+        augmentation={
+            "enabled": True,
+            "augmentation_factor": 0.5,
+            "prob_1spk": 1.0,
+            "prob_2spk": 0.0,
+            "prob_3spk": 0.0,
+            "prob_4spk": 0.0,
+        },
+        fs=fs,
+        transform=transform,
+    )
+    expected_other = tmp_path / get_single_speaker_index_filename(
+        fs, int(3.0 * fs), int(2.0 * fs)
+    )
+    assert expected_other.exists()
+    assert "LONG_Array1" in ds_other.single_speaker_dict
+    assert "SHORT_Array1" not in ds_other.single_speaker_dict
 
 
 def test_dynamic_mic_subsampling_rand3_8_and_single_channel_expansion(

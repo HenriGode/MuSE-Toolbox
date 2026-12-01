@@ -14,6 +14,26 @@ from muse_toolbox.utils import STFTtransform
 log = logging.getLogger(__name__)
 
 
+def get_single_speaker_index_filename(
+    fs: int, chunk_samples: int, hop_samples: int
+) -> str:
+    """Returns the chunk-specific filename for the AMI single-speaker index.
+
+    Encoding ``fs``, ``chunk_samples``, and ``hop_samples`` ensures that switching
+    chunk durations or overlaps (e.g., 5.0 s / 2.5 s non-causal vs. 7.0 s / 2.0 s
+    causal) never loads or overwrites an incompatible index file.
+
+    Args:
+        fs (int): Sampling frequency in Hz.
+        chunk_samples (int): Training chunk length in samples.
+        hop_samples (int): Sliding stride in samples used to scan solo chunks.
+
+    Returns:
+        str: Filename relative to the precomputed dataset root directory.
+    """
+    return f"single_speaker_index_{int(fs)}Hz_chunk{int(chunk_samples)}_hop{int(hop_samples)}.npy"
+
+
 class DynamicChunkDataset(Dataset):
     """Universal dataset for dynamic slicing of memory-mapped recordings.
 
@@ -327,39 +347,64 @@ class DynamicChunkDataset(Dataset):
             for k in self.valid_keys
         ]
 
-        # Load single speaker index if augmentation is enabled
+        # Load (or build on-demand) single-speaker index if augmentation is enabled
         if (
             self.augmentation
             and self.augmentation.get("enabled", False)
             and self.split == "train"
         ):
-            idx_path = self.data_dir.parent / f"single_speaker_index_{self.fs}Hz.npy"
+            idx_filename = get_single_speaker_index_filename(
+                self.fs, self.chunk_samples, self.hop_samples
+            )
+            idx_path = self.data_dir.parent / idx_filename
             if idx_path.exists():
                 self.single_speaker_index = np.load(idx_path).tolist()
-
-                self.single_speaker_dict: dict[str, dict[int, list[int]]] = {}
-                for item in self.single_speaker_index:
-                    m_id, a_id, s_idx = item.split("_")
-                    key = f"{m_id}_{a_id}"
-                    start_idx = int(s_idx)
-                    end_idx = start_idx + self.chunk_samples
-
-                    if key in self.mmap_sad and end_idx <= self.mmap_sad[key].shape[-1]:
-                        sad_chunk = self.mmap_sad[key][:, start_idx:end_idx]
-                        active_speaker = int(np.argmax(sad_chunk.sum(axis=1)))
-
-                        if key not in self.single_speaker_dict:
-                            self.single_speaker_dict[key] = {}
-                        if active_speaker not in self.single_speaker_dict[key]:
-                            self.single_speaker_dict[key][active_speaker] = []
-
-                        self.single_speaker_dict[key][active_speaker].append(start_idx)
             else:
-                self.single_speaker_index = []
-                self.single_speaker_dict = {}
-                log.warning(
-                    f"Augmentation enabled but no single_speaker_index.npy found at {idx_path}"
+                log.info(
+                    f"Single-speaker index '{idx_filename}' not found; scanning "
+                    "precomputed *_sad.npy files for current chunk/hop settings..."
                 )
+                built_chunks: list[str] = []
+                for key in self.valid_keys:
+                    sad_mmap = self.mmap_sad[key]
+                    length = int(sad_mmap.shape[-1])
+                    start_idx = 0
+                    while start_idx + self.chunk_samples <= length:
+                        chunk_sad = sad_mmap[:, start_idx : start_idx + self.chunk_samples]
+                        is_single_speaker_chunk = chunk_sad.any(axis=-1).sum() == 1
+                        chunk_counts = chunk_sad.sum(axis=0)
+                        if (
+                            np.sum(chunk_counts == 1) >= self.chunk_samples // 2
+                            and is_single_speaker_chunk
+                        ):
+                            built_chunks.append(f"{key}_{start_idx}")
+                        start_idx += self.hop_samples
+                self.single_speaker_index = built_chunks
+                if self.allowed_keys is None and built_chunks:
+                    np.save(idx_path, np.array(built_chunks, dtype=str))
+                    log.info(
+                        f"Saved {len(built_chunks)} single-speaker chunks to {idx_path}"
+                    )
+
+            self.single_speaker_dict: dict[str, dict[int, list[int]]] = {}
+            for item in self.single_speaker_index:
+                parts = item.rsplit("_", 1)
+                if len(parts) != 2:
+                    continue
+                key, s_idx = parts
+                start_idx = int(s_idx)
+                end_idx = start_idx + self.chunk_samples
+
+                if key in self.mmap_sad and end_idx <= self.mmap_sad[key].shape[-1]:
+                    sad_chunk = self.mmap_sad[key][:, start_idx:end_idx]
+                    active_speaker = int(np.argmax(sad_chunk.sum(axis=1)))
+
+                    if key not in self.single_speaker_dict:
+                        self.single_speaker_dict[key] = {}
+                    if active_speaker not in self.single_speaker_dict[key]:
+                        self.single_speaker_dict[key][active_speaker] = []
+
+                    self.single_speaker_dict[key][active_speaker].append(start_idx)
 
     def _compute_default_train_items_per_epoch(self) -> int:
         """Computes 100% unique corpus duration per epoch in training chunks.

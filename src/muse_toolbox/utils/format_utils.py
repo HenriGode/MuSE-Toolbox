@@ -1,4 +1,161 @@
-""""""
+"""Formatting and Hydra run-naming utilities for MuSE-Toolbox."""
+
+import logging
+from collections.abc import Mapping
+from typing import Any
+
+from omegaconf import OmegaConf
+
+log = logging.getLogger(__name__)
+
+
+def target_to_name(target_str: str | None) -> str:
+    """Extracts a clean lowercase identifier from a Hydra ``_target_`` string.
+
+    Avoids relying on ``hydra:runtime.choices`` (which can break on HPC/Submitit
+    worker nodes) by deriving the name directly from the resolved class path.
+
+    Args:
+        target_str (str | None): Fully qualified Python import path from Hydra's
+            ``_target_`` field.
+
+    Returns:
+        str: Normalized lowercase component name (e.g., ``"logmel"``, ``"csipd"``,
+            ``"transformer"``).
+    """
+    if not target_str:
+        return "unknown"
+    name = str(target_str).split(".")[-1].lower()
+    for suffix in (
+        "_feature_extractor",
+        "featureextractor",
+        "_feature_encoder",
+        "featureencoder",
+        "channelcombinator",
+        "_estimator",
+        "estimator",
+    ):
+        name = name.replace(suffix, "")
+    name = name.strip("_")
+    if name.startswith("selfattention"):
+        return "self_attention"
+    return name or "unknown"
+
+
+def _format_feature_extractor_name(fe_cfg: Mapping[str, Any] | None) -> str | None:
+    """Formats a feature extractor config node into a concise run-name token.
+
+    Args:
+        fe_cfg (Mapping[str, Any] | None): Feature extractor config mapping.
+
+    Returns:
+        str | None: Short feature tag (e.g., ``"logmel"``, ``"csipd"``,
+            ``"logmel_all"``), or ``None`` if absent.
+    """
+    if not fe_cfg or not isinstance(fe_cfg, Mapping):
+        return None
+    target = fe_cfg.get("_target_")
+    if not target:
+        return None
+    base = target_to_name(str(target))
+    if base == "stacked":
+        sub_fes = fe_cfg.get("feature_extractors")
+        if sub_fes:
+            sub_names = [
+                n
+                for sub in sub_fes
+                if (n := _format_feature_extractor_name(sub)) is not None
+            ]
+            if sub_names:
+                return "+".join(sub_names)
+    mode = fe_cfg.get("mode")
+    if base in {"logmel", "purestft"} and isinstance(mode, str) and mode.lower() == "all":
+        return f"{base}_all"
+    return base
+
+
+def build_run_name(
+    dataset_cfg: Mapping[str, Any] | None,
+    model_cfg: Mapping[str, Any] | None,
+) -> str:
+    """Constructs a unique, filesystem-safe run name from dataset and model configs.
+
+    Automatically encodes dataset ID, AMI 8-channel filtering (``only_8ch_circular``),
+    primary and conditioning feature extractors, estimator type, fusion mode
+    (``early`` / ``film``), causality (``causal`` / ``noncausal``), and optional
+    channel-permutation augmentation (``perm``). Also supports RTF estimation
+    configs cleanly.
+
+    Args:
+        dataset_cfg (Mapping[str, Any] | None): Resolved ``dataset`` config subtree.
+        model_cfg (Mapping[str, Any] | None): Resolved ``model`` config subtree.
+
+    Returns:
+        str: Descriptive run name suitable for WandB and Hydra output directories.
+    """
+    parts: list[str] = []
+
+    # 1. Dataset identifier (+ AMI 8-ch circular filter tag)
+    if isinstance(dataset_cfg, Mapping):
+        ds_id = str(dataset_cfg.get("id", "unknown")).strip()
+        if ds_id:
+            parts.append(ds_id)
+        if bool(dataset_cfg.get("only_8ch_circular", False)):
+            parts.append("8ch")
+
+    if not isinstance(model_cfg, Mapping):
+        return "_".join(parts) if parts else "run"
+
+    # 2. Source counting models (feature_extractor + source_count_estimator)
+    fe_cfg = model_cfg.get("feature_extractor")
+    if isinstance(fe_cfg, Mapping) and fe_cfg.get("_target_"):
+        fe_name = _format_feature_extractor_name(fe_cfg) or "unknown"
+        cond_cfg = model_cfg.get("cond_feature_extractor")
+        cond_name = _format_feature_extractor_name(cond_cfg)
+        parts.append(f"{fe_name}+{cond_name}" if cond_name else fe_name)
+
+        est_cfg = model_cfg.get("source_count_estimator")
+        if isinstance(est_cfg, Mapping) and est_cfg.get("_target_"):
+            est_name = target_to_name(str(est_cfg.get("_target_")))
+            fusion_mode = est_cfg.get("fusion_mode")
+            if fusion_mode is not None and str(fusion_mode).strip():
+                fm = str(fusion_mode).strip().lower()
+                if est_name == "fusiontransformer":
+                    parts.append(f"transformer_{fm}")
+                else:
+                    parts.append(f"{est_name}_{fm}")
+            else:
+                parts.append(est_name)
+
+            causal_flag = est_cfg.get("causal")
+            if causal_flag is not None:
+                parts.append("causal" if bool(causal_flag) else "noncausal")
+
+        if bool(model_cfg.get("permute_channels", False)):
+            parts.append("perm")
+
+        return "_".join(parts)
+
+    # 3. RTF estimation models fallback
+    rtf_est_cfg = model_cfg.get("rtf_estimator")
+    if isinstance(rtf_est_cfg, Mapping) and rtf_est_cfg.get("_target_"):
+        parts.append(target_to_name(str(rtf_est_cfg.get("_target_"))))
+        bf_type = model_cfg.get("bf_type")
+        if bf_type:
+            parts.append(str(bf_type).strip().lower())
+        return "_".join(parts)
+
+    # 4. Generic fallback
+    if model_cfg.get("_target_"):
+        parts.append(target_to_name(str(model_cfg.get("_target_"))))
+    return "_".join(parts) if parts else "run"
+
+
+def register_hydra_resolvers() -> None:
+    """Registers custom OmegaConf resolvers (``tname`` and ``run_name``) for Hydra."""
+    OmegaConf.register_new_resolver("tname", target_to_name, replace=True)
+    OmegaConf.register_new_resolver("run_name", build_run_name, replace=True)
+
 
 def format_memory(memory_bytes: int) -> str:
     """Formats a memory size in bytes into a human-readable string.

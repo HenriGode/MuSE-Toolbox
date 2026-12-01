@@ -6,6 +6,9 @@ import torch
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
+from muse_toolbox.data.components.dynamic_chunk_dataset import (
+    get_single_speaker_index_filename,
+)
 from muse_toolbox.data.datamodules.base_datamodule import BaseDataModule
 
 log = logging.getLogger(__name__)
@@ -317,9 +320,8 @@ class AMIDataModule(BaseDataModule):
                             start_idx += hop_samples
 
         if self.augmentation.get("enabled", False):
-            index_path = (
-                self.precomputed_dir
-                / f"single_speaker_index_{self.sampling_frequency}Hz.npy"
+            index_path = self.precomputed_dir / get_single_speaker_index_filename(
+                self.sampling_frequency, chunk_samples, hop_samples
             )
             np.save(index_path, np.array(single_speaker_chunks, dtype=str))
 

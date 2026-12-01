@@ -1,6 +1,6 @@
 _target_: lightning.pytorch.loggers.WandbLogger
 project: "J3_test"
-name: "${dataset.id}_${tname:${model.feature_extractor._target_}}_${tname:${model.source_count_estimator._target_}}"
+name: "${run_name:${dataset},${model}}"
 group: "SAD"
 dir: "${hydra:runtime.output_dir}/logging"
 save_dir: "${hydra:runtime.output_dir}/logging"
