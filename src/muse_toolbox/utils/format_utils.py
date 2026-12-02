@@ -69,8 +69,15 @@ def _format_feature_extractor_name(fe_cfg: Mapping[str, Any] | None) -> str | No
             if sub_names:
                 return "+".join(sub_names)
     mode = fe_cfg.get("mode")
-    if base in {"logmel", "purestft"} and isinstance(mode, str) and mode.lower() == "all":
+    mode_str = str(mode).strip().lower() if isinstance(mode, str) else ""
+    if base in {"logmel", "purestft"} and mode_str == "all":
         return f"{base}_all"
+    if base in {"ipd", "csipd", "psc"}:
+        if mode_str == "furthest":
+            num_pairs = int(fe_cfg.get("num_pairs", 4) or 4)
+            return f"{base}_fur{num_pairs}"
+        if mode_str == "ref":
+            return f"{base}_ref"
     return base
 
 

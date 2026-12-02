@@ -1585,3 +1585,116 @@ def test_ami_single_speaker_index_caching_subset_and_missing_meeting_recovery(
     recovered_entries = set(np.load(circ8_idx_path).tolist())
     assert all("EN2001a_Array1" not in e for e in recovered_entries)
     assert "TS3003a_Array1_0" in recovered_entries
+
+
+def test_run_name_furthest_pairs_and_resume_ckpt_wiring(tmp_path: Path) -> None:
+    """Verifies build_run_name furthest-pair tokens, resume_ckpt default, and soundfile fallback."""
+    import sys
+    from unittest.mock import patch
+
+    import soundfile as sf
+    from hydra import compose, initialize_config_dir
+    from hydra.core.global_hydra import GlobalHydra
+    from muse_toolbox.utils.audio_utils import load_audio
+    from muse_toolbox.utils.format_utils import build_run_name
+
+    ds_cfg = {"id": "ami", "only_8ch_circular": True}
+
+    def _fusion_model_cfg(
+        cond_target: str, mode: str, fusion_mode: str, num_pairs: int = 4, causal: bool = False
+    ) -> dict[str, Any]:
+        return {
+            "feature_extractor": {
+                "_target_": "muse_toolbox.models.components.feature_extractors.LogMel_Feature_Extractor",
+                "mode": "ref",
+            },
+            "cond_feature_extractor": {
+                "_target_": cond_target,
+                "mode": mode,
+                "num_pairs": num_pairs,
+            },
+            "source_count_estimator": {
+                "_target_": "muse_toolbox.models.source_counting.estimators.transformer_estimator.FusionTransformerEstimator",
+                "fusion_mode": fusion_mode,
+                "causal": causal,
+            },
+            "permute_channels": False,
+        }
+
+    csipd_t = "muse_toolbox.models.components.feature_extractors.CSIPD_Feature_Extractor"
+    psc_t = "muse_toolbox.models.components.feature_extractors.PSC_Feature_Extractor"
+
+    assert (
+        build_run_name(ds_cfg, _fusion_model_cfg(csipd_t, "all", "early"))
+        == "ami_8ch_logmel+csipd_transformer_early_noncausal"
+    )
+    assert (
+        build_run_name(ds_cfg, _fusion_model_cfg(csipd_t, "furthest", "early", num_pairs=4))
+        == "ami_8ch_logmel+csipd_fur4_transformer_early_noncausal"
+    )
+    assert (
+        build_run_name(ds_cfg, _fusion_model_cfg(csipd_t, "furthest", "film", num_pairs=2))
+        == "ami_8ch_logmel+csipd_fur2_transformer_film_noncausal"
+    )
+    assert (
+        build_run_name(
+            ds_cfg,
+            {
+                "feature_extractor": {"_target_": psc_t, "mode": "furthest", "num_pairs": 4},
+                "source_count_estimator": {
+                    "_target_": "muse_toolbox.models.source_counting.estimators.transformer_estimator.TransformerEstimator",
+                    "causal": True,
+                },
+            },
+        )
+        == "ami_8ch_psc_fur4_transformer_causal"
+    )
+    assert (
+        build_run_name(
+            ds_cfg,
+            {
+                "feature_extractor": {"_target_": csipd_t, "mode": "ref"},
+                "source_count_estimator": {
+                    "_target_": "muse_toolbox.models.source_counting.estimators.transformer_estimator.TransformerEstimator",
+                    "causal": False,
+                },
+            },
+        )
+        == "ami_8ch_csipd_ref_transformer_noncausal"
+    )
+
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(
+        config_dir="/data4/Henri/MuSE-Toolbox/configs", version_base=None
+    ):
+        cfg = compose(config_name="default")
+        assert cfg.resume_ckpt is None
+        cfg_fur4 = compose(
+            config_name="default",
+            overrides=[
+                "dataset=ami",
+                "dataset.only_8ch_circular=true",
+                "model=osc_fusion",
+                "model.source_count_estimator.fusion_mode=early",
+                "model.source_count_estimator.causal=false",
+                "model.cond_feature_extractor.mode=furthest",
+                "model.cond_feature_extractor.num_pairs=4",
+            ],
+        )
+        from muse_toolbox.utils.format_utils import register_hydra_resolvers
+
+        register_hydra_resolvers()
+        assert cfg_fur4.logger.name == "ami_8ch_logmel+csipd_fur4_transformer_early_noncausal"
+
+    # Verify load_audio works cleanly and test soundfile fallback path
+    wav_path = tmp_path / "test.wav"
+    sig = np.sin(2.0 * np.pi * 440.0 * np.arange(1600, dtype=np.float32) / 16000.0)
+    sf.write(str(wav_path), sig, 16000)
+    audio_loaded, sr_loaded = load_audio(wav_path, sampling_frequency=16000)
+    assert audio_loaded.shape == (1, 1600)
+    assert int(sr_loaded) == 16000
+
+    with patch.dict(sys.modules, {"torchcodec": None, "torchcodec.decoders": None}):
+        audio_fb, sr_fb = load_audio(wav_path, signal_len=0.05, sampling_frequency=16000)
+        assert audio_fb.shape == (1, 800)
+        assert int(sr_fb) == 16000

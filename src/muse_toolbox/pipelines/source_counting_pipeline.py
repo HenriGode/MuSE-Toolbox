@@ -371,8 +371,12 @@ def run_source_counting_pipeline(cfg: DictConfig) -> str | None:
     
     # 6. Train and Test
     if cfg.get("train", True):
-        log.info("Starting training...")
-        trainer.fit(model, datamodule=datamodule)
+        resume_ckpt = cfg.get("resume_ckpt", None)
+        if resume_ckpt:
+            log.info(f"Starting training (resuming from checkpoint: {resume_ckpt})...")
+        else:
+            log.info("Starting training...")
+        trainer.fit(model, datamodule=datamodule, ckpt_path=resume_ckpt)
         
     if cfg.get("test", True):
         log.info("Starting testing...")

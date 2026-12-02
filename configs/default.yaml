@@ -17,6 +17,7 @@ test: True
 # Optional separate or multi-dataset testing list/dict (e.g. [ami, brudex, pra_anf_circ_8ch]).
 # When null, testing runs on the primary `dataset` above.
 test_datasets: null
+resume_ckpt: null
 predict: False
 predictions_dir: null
 

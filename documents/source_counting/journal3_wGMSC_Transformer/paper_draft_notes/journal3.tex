@@ -1234,6 +1234,7 @@ The training dataset (Circ8, Rand8, Rand3-8, \gls{BRUDEX}, or \gls{AMI}) determi
 
 
 \section{Experimental Setup}
+\label{sec:experimental_setup}
 % Detail how the models are trained and what they are tested on.
 
 \subsection{Implementation Details}
@@ -1263,7 +1264,36 @@ All neural models are trained by minimizing frame-wise categorical cross-entropy
 
 
 \section{Results and Discussion}
+\label{sec:results_discussion}
 % The culmination of Phase 4 of your project plan.
+
+\subsection{Cornell et al.\ Non-Causal Baselines}
+\label{sec:results_cornell_noncausal}
+
+As our initial experimental benchmark, we train and evaluate the three non-causal ($\texttt{causal} = \texttt{False}$) Transformer baselines adapted from Cornell et al.~\cite{cornell2022overlapped} on the homogeneous $8$-channel circular subset (\texttt{only\_8ch\_circular=True}) of the real-world \gls{AMI} corpus (\Cref{sec:datasets}):
+\begin{enumerate}
+  \item \textbf{Spectral-Only Reference (\texttt{LogMel}):} Single-stream Transformer (\Cref{sec:causal_transformer_base}) receiving single-channel Log-Mel energies $\mathbf{Z}_{\mathrm{mel}}^{(\mathrm{ref})}$ ($D_{\mathrm{mel}} = 80$, $\texttt{log\_offset} = 10^{-6}$, full bandwidth up to $f_s / 2 = \SI{8}{\kilo\hertz}$). During training, one microphone channel is sampled uniformly per chunk; validation selects one fixed-seed microphone per array recording ($22$ trials); and testing evaluates all $8$ microphones exhaustively ($24 \times 8 = 192$ trials).
+  \item \textbf{Early Fusion (\texttt{LogMel+CSIPD Early}):} Dual-stream fusion Transformer (\Cref{sec:early_fusion}, $\texttt{fusion\_mode=early}$) combining reference-channel $\mathbf{Z}_{\mathrm{mel}}^{(\mathrm{ref})}$ ($m_{\mathrm{ref}} = 1$, $D_{\mathrm{spec}} = 80$) with flattened all-pairs $\mathbf{Z}_{\mathrm{CSIPD}}$ ($M = 8$, $\mathcal{P}_{\mathrm{all}}$ with $P = 28$ pairs, $2F = 398$, yielding $D_{\mathrm{spat}} = 11{,}144$ and $D_{\mathrm{cat,spat}} = 167{,}160$ after $N_{\mathrm{ctx}} = 15$ cat-pooling) via separate \gls{LN} stems prior to input concatenation.
+  \item \textbf{Late \gls{FiLM} Fusion (\texttt{LogMel+CSIPD FiLM}):} Dual-stream fusion Transformer (\Cref{sec:late_fusion_film}, $\texttt{fusion\_mode=film}$) with identical spectral and spatial context streams, where $\bar{\mathbf{U}}_{\mathrm{spat}} \in \mathbb{R}^{167{,}160 \times T'}$ modulates the spectral representation via identity-centered \gls{FiLM} layers prior to each of the $R = 4$ \gls{TE} blocks.
+\end{enumerate}
+
+Across all three ongoing runs, audio is processed with the $f_s = \SI{16}{\kilo\hertz}$, $L_{\mathrm{win}} = 400$, $L_{\mathrm{hop}} = 160$ ($F = 199$) \gls{STFT} configuration of~\Cref{sec:experimental_setup,sec:signal_model_stft} using canonical ascending channel ordering ($\texttt{permute\_channels=False}$). The homogeneous $8$-channel \gls{AMI} partition comprises $198$ array recordings in training ($134$ meetings), $22$ in validation ($18$ meetings), and $24$ in testing ($16$ meetings), using \SI{5.0}{\second} random training chunks (half-overlap sampling reference, $+70\%$ dynamic mixing augmentation yielding $170\%$ unique epoch duration with $K \in \{2, 3, 4\}$ concurrent speakers and $\mathcal{N}(0, 4^2)\,\si{\decibel}$ relative \gls{SIR} clamped to $[-10, 10]\,\si{\decibel}$) and \SI{3.0}{\second} sliding evaluation windows with \SI{1.5}{\second} overlap and logit averaging (\texttt{overlap\_avg}). Following Cornell et al.~\cite{cornell2022overlapped}, speaker counts above $K_{\max} = 4$ (occurring in rare $5$-speaker overlaps of training sessions \texttt{EN2001a} and \texttt{EN2001e}) are clamped to index $4$ in the loss without modifying raw annotations. Shared Transformer hyperparameters match Cornell's defaults ($T_{\mathrm{c}} = 7 \Rightarrow N_{\mathrm{ctx}} = 15$, $T_{\mathrm{sub}} = 10$ with piecewise linear upsampling, $D_{\mathrm{emb}} = 384$, $H = 4$, $D_{\mathrm{FFN}} = 1024$, $R = 4$, dropout $0.2$, $\texttt{max\_seq\_len} = 10{,}000$), and optimization uses \texttt{RAdam} ($\mathrm{lr} = 10^{-4}$, decoupled weight decay $10^{-4}$), batch size $16$, gradient clipping at $5.0$, $\texttt{bf16-mixed}$ precision, up to $100$ epochs with \texttt{seed=777}, \texttt{ReduceLROnPlateau} (factor $0.5$, patience $5$), and early stopping (patience $15$) on stitched validation loss. Key deviations from~\cite{cornell2022overlapped} in this first experiment are the unified \SI{25}{\milli\second} unpadded \gls{STFT} ($F = 199$ vs.\ \SI{50}{\milli\second} padded $1600$-point \acrshort{FFT}), inclusion of all $P = 28$ \gls{CSIPD} pairs instead of $4$ antipodal pairs, omission of SpecAugment, and independent per-array evaluation rather than multi-array posterior averaging. \Cref{tab:cornell_noncausal_baselines} summarizes the configured architectures and profiled complexity; experimental evaluation metrics are omitted here as all three training runs are currently in progress.
+
+\begin{table*}[t]
+  \centering
+  \caption{Configuration and Profiled System Complexity of the Three Ongoing Non-Causal Baselines on $8$-Channel Circular \gls{AMI} ($\texttt{only\_8ch\_circular=True}$, $K_{\max} = 4$, $T_{\mathrm{c}} = 7$, $T_{\mathrm{sub}} = 10$, $\texttt{bf16-mixed}$). Evaluation Metrics Will Be Added Upon Run Completion.}
+  \label{tab:cornell_noncausal_baselines}
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabular}{lccccccc}
+    \toprule
+    \textbf{System} & \textbf{Features} & \textbf{Pairs $P$} & \textbf{Input Widths ($D_{\mathrm{spec}} / D_{\mathrm{spat}}$)} & \textbf{Params [M]} & \textbf{GFLOPS/s} & \textbf{Alg.\ Latency} & \textbf{$\mathrm{mAP}$ / $\mathrm{F1}$} \\
+    \midrule
+    Single-Channel Spectral & $\mathbf{Z}_{\mathrm{mel}}^{(\mathrm{ref})}$ & -- & $80$ / -- & $5.99$ & $0.123$ & \SI{3.0}{\second} & Pending \\
+    Early Fusion & $\mathbf{Z}_{\mathrm{mel}}^{(\mathrm{ref})} + \mathbf{Z}_{\mathrm{CSIPD}}$ & $28$ ($\mathcal{P}_{\mathrm{all}}$) & $80$ / $11{,}144$ & $70.51$ & $1.44$ & \SI{3.0}{\second} & Pending \\
+    Late \gls{FiLM} Fusion & $\mathbf{Z}_{\mathrm{mel}}^{(\mathrm{ref})} + \mathbf{Z}_{\mathrm{CSIPD}}$ & $28$ ($\mathcal{P}_{\mathrm{all}}$) & $80$ / $11{,}144$ & $519.84$ & $10.42$ & \SI{3.0}{\second} & Pending \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
 
 \subsection{Feature Ablation: Spectral vs. Spatial}
 % Compare the performance of Mel-filterbanks vs. CSIPD vs. Whitened GMSC. Show the benefit of combining activation and deactivation features.

@@ -1,10 +1,28 @@
-import torch
+import os
+
 import pandas as pd
+import soundfile as sf
+import torch
+
+from muse_toolbox.data.simulation.scenario_generation import activity_dict2tensor
 from muse_toolbox.metrics.base_metric import BaseMetric
 from muse_toolbox.utils import STFTtransform
-from torchcodec.encoders import AudioEncoder
-import os
-from muse_toolbox.data.simulation.scenario_generation import activity_dict2tensor
+
+
+def _write_audio_file(samples: torch.Tensor, sample_rate: int, dest: str) -> None:
+    """Writes a ``(C, T)`` waveform tensor to disk using ``torchcodec`` or ``soundfile``.
+
+    Args:
+        samples (torch.Tensor): Waveform tensor of shape ``(C, T)``.
+        sample_rate (int): Sampling rate in Hz.
+        dest (str): Destination audio file path.
+    """
+    try:
+        from torchcodec.encoders import AudioEncoder
+
+        AudioEncoder(samples=samples.cpu(), sample_rate=sample_rate).to_file(dest=dest)
+    except (ImportError, OSError):
+        sf.write(dest, samples.detach().cpu().numpy().T, sample_rate)
 
 
 class SAVE_AUDIO(BaseMetric):
@@ -118,10 +136,11 @@ class SAVE_AUDIO(BaseMetric):
                 save_dir_bf = f"{save_dir_model}/{bf_type}"
                 os.makedirs(save_dir_bf, exist_ok=True)
 
-                AudioEncoder(
-                    samples=pred_target.cpu(),
+                _write_audio_file(
+                    samples=pred_target,
                     sample_rate=int(self.transform.sampling_frequency),
-                ).to_file(dest=f"{save_dir_bf}/scenario_{scenario_id}.wav")
+                    dest=f"{save_dir_bf}/scenario_{scenario_id}.wav",
+                )
 
             save_dir_noisy = f"{savedir}/noisy"
             os.makedirs(save_dir_noisy, exist_ok=True)
@@ -129,10 +148,11 @@ class SAVE_AUDIO(BaseMetric):
                 noisy = torch.stack([r[self.ref_channel] for r in refs.values()]).sum(
                     dim=0, keepdim=True
                 )
-                AudioEncoder(
-                    samples=noisy.cpu(),
+                _write_audio_file(
+                    samples=noisy,
                     sample_rate=int(self.transform.sampling_frequency),
-                ).to_file(dest=f"{save_dir_noisy}/scenario_{scenario_id}.wav")
+                    dest=f"{save_dir_noisy}/scenario_{scenario_id}.wav",
+                )
 
             save_dir_groundtruth = f"{savedir}/groundtruth"
             os.makedirs(save_dir_groundtruth, exist_ok=True)
@@ -146,10 +166,11 @@ class SAVE_AUDIO(BaseMetric):
                     refs, target_id_stream, id_map
                 )  # (M, N)
 
-                AudioEncoder(
-                    samples=input_target.cpu(),
+                _write_audio_file(
+                    samples=input_target,
                     sample_rate=int(self.transform.sampling_frequency),
-                ).to_file(dest=f"{save_dir_groundtruth}/scenario_{scenario_id}.wav")
+                    dest=f"{save_dir_groundtruth}/scenario_{scenario_id}.wav",
+                )
 
     def compute(self) -> dict | None:
         """Returns a dummy result indicating that the saving process ran.
