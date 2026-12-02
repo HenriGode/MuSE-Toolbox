@@ -280,6 +280,7 @@ export TORCH_HOME='${TARGET_CACHE_DIR}/torch'
 export WANDB_CACHE_DIR='${TARGET_CACHE_DIR}/wandb'
 export WANDB_DIR='${REPO_ROOT}/outputs'
 export MPLCONFIGDIR="/tmp/mpl_\$\$"
+export WANDB_MODE='${WANDB_MODE_RESOLVED}'
 export HYDRA_FULL_ERROR=1
 mkdir -p "\${MPLCONFIGDIR}"
 
