@@ -1044,7 +1044,7 @@ Finally, the \gls{AMI} dataset consists of real-world acoustic recordings captur
     Rand8 & Simulated (Image Source) & Randomized Planar (\SI{20}{\centi\meter} $\times$ \SI{20}{\centi\meter} square) & $8$ \\
     Rand3-8 & Dynamic Subset of Rand8 & Randomized Planar (\SI{20}{\centi\meter} $\times$ \SI{20}{\centi\meter} square) & $3$ to $8$ \\
     \gls{BRUDEX} & Measured RIRs \& Recorded Noise & Dummy Head (BTE and In-Ear) & $2$ to $6$ \\
-    \gls{AMI} & Real-World Recordings & Uniform Circular ($r = \SI{10}{\centi\meter}$) \& Uniform Linear & $4$, $8$, and $10$ \\
+    \gls{AMI} & Real-World Recordings & Uniform Circular ($r = \SI{10}{\centi\meter}$) \& Uniform Linear & $4$, $8$, $9$, and $10$ \\
     \hline
   \end{tabular}
 \end{table*}
@@ -1137,13 +1137,13 @@ The Edinburgh room features two $8$-channel uniform circular arrays with a radiu
 The Idiap room contains one $8$-channel uniform circular array on the table (Array $1$)
 and one $4$-channel uniform circular array mounted on the ceiling (Array $2$).
 Finally, the TNO room is equipped with an $8$-channel uniform circular array on the table (Array $1$)
-and a $10$-channel linear array (Array $2$).
-Two array selection regimes are supported on \gls{AMI}: (i) a homogeneous $8$-channel circular subset comprising Array $1$ across all three rooms and Edinburgh Array $2$ (excluding Idiap $4$-channel Array $2$ and TNO $10$-channel linear Array $2$) for fixed-width $M=8$ baseline architectures, and (ii) the complete heterogeneous corpus spanning $M \in \{4, 8, 10\}$ circular and linear arrays for variable-$M$ evaluation.
+and a $10$-channel linear array (Array $2$); in training session \texttt{TS3009d}, channel $9$ of Array $2$ (\texttt{TS3009d.Array2-09.wav}) is an empty zero-sample file in the official corpus release and is omitted, yielding a $9$-channel array for that session.
+Two array selection regimes are supported on \gls{AMI}: (i) a homogeneous $8$-channel circular subset comprising Array $1$ across all three rooms and Edinburgh Array $2$ (excluding Idiap $4$-channel Array $2$ and TNO linear Array $2$) for fixed-width $M=8$ baseline architectures, and (ii) the complete heterogeneous corpus spanning $M \in \{4, 8, 9, 10\}$ circular and linear arrays for variable-$M$ evaluation.
 
 The data preparation adapts the protocol of Cornell et al.~\cite{cornell2022overlapped}.
 Whereas Cornell et al.~\cite{cornell2022overlapped} trained on Kaldi \texttt{tri3} forced-alignment labels derived from close-talk headset microphones and tested against manual annotations, we derive ground-truth \gls{SAD} labels across all splits directly from the official segment-level manual annotations (\texttt{segments.xml} in \texttt{ami\_public\_manual\_1.6.2}, matching the speaker-count class distribution of~\cite{cornell2022overlapped}), mapped causally to \gls{STFT} frames as described in~\Cref{sec:problem_formulation}.
 The division of recorded meetings into training, validation, and testing sets strictly adheres
-to the official \gls{AMI} Full-corpus-ASR partition across all three rooms.
+to the official \gls{AMI} Full-corpus-ASR partition across all three rooms ($136$ training, $18$ validation, and $16$ testing meetings), omitting the two training sessions \texttt{IS1003b} and \texttt{IS1007d} whose distant microphone-array recordings are absent in the official corpus release, which leaves $134$ training meetings (\SI{79.65}{\hour} of unique session audio, alongside \SI{9.67}{\hour} for validation and \SI{9.06}{\hour} for testing).
 
 During training, a dynamic data augmentation strategy is employed
 to counteract class imbalance and expose the model to higher overlap multiplicities.

@@ -115,9 +115,88 @@ def test_ami_database_10ch_array2_support(tmp_path: Path) -> None:
     audio, sad_samples = db.get_meeting(meeting_id, "Array2")
 
     assert audio.shape == (10, num_samples)
+    assert db.last_channel_indices == list(range(10))
     assert "A" in sad_samples
     assert sad_samples["A"].shape == (num_samples,)
     assert int(sad_samples["A"].sum().item()) == int(0.08 * fs)
+
+
+def test_ami_database_skips_empty_channel_and_omits_broken_meetings(
+    tmp_path: Path,
+) -> None:
+    """Verifies empty 44-byte WAV channels (TS3009d ch 09) are skipped and IS1003b/IS1007d are omitted."""
+    import struct
+    import yaml
+
+    fs = 16000
+    num_samples = 1600
+    meeting_id = "TS3009d"
+    audio_dir = tmp_path / meeting_id / "audio"
+    audio_dir.mkdir(parents=True)
+    seg_dir = tmp_path / "Annotations_1.6.2_manual" / "segments"
+    seg_dir.mkdir(parents=True)
+
+    t = np.linspace(0.0, 1.0, num_samples, endpoint=False, dtype=np.float32)
+    signals: dict[int, np.ndarray] = {}
+    for ch_idx in range(1, 11):
+        wav_path = audio_dir / f"{meeting_id}.Array2-{ch_idx:02d}.wav"
+        if ch_idx == 9:
+            # Exact 44-byte RIFF/WAV header with 0-byte data chunk (matching TS3009d.Array2-09.wav)
+            empty_wav = struct.pack(
+                "<4sI4s4sIHHIIHH4sI",
+                b"RIFF",
+                36,
+                b"WAVE",
+                b"fmt ",
+                16,
+                1,
+                1,
+                fs,
+                fs * 2,
+                2,
+                16,
+                b"data",
+                0,
+            )
+            assert len(empty_wav) == 44
+            wav_path.write_bytes(empty_wav)
+        else:
+            sig = 0.05 * float(ch_idx) * np.sin(2.0 * np.pi * 220.0 * t)
+            signals[ch_idx] = sig.astype(np.float32)
+            sf.write(str(wav_path), signals[ch_idx], fs)
+
+    (seg_dir / f"{meeting_id}.A.segments.xml").write_text(
+        '<nite:root xmlns:nite="http://nite.sourceforge.net/">'
+        '<segment nite:id="1" transcriber_start="0.01" transcriber_end="0.05"/>'
+        "</nite:root>",
+        encoding="utf-8",
+    )
+
+    parser = AMISegmentsXMLParser(data_dir=tmp_path, sampling_frequency=fs)
+    db = AMIDatabase(data_dir=tmp_path, label_parser=parser, sampling_frequency=fs)
+    audio, _ = db.get_meeting(meeting_id, "Array2")
+
+    assert audio.shape == (9, num_samples)
+    assert db.last_channel_indices == [0, 1, 2, 3, 4, 5, 6, 7, 9]
+    # Last row (index 8) must correspond to physical channel 10, not channel 8 or 9
+    assert float(audio[8].abs().max().item()) > 0.45
+
+    try:
+        db.get_meeting("MISSING", "Array1")
+        raise AssertionError("Expected FileNotFoundError for missing meeting audio.")
+    except FileNotFoundError:
+        pass
+
+    ami_cfg = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / "configs" / "dataset" / "ami.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "IS1003b" not in ami_cfg["train_meetings"]
+    assert "IS1007d" not in ami_cfg["train_meetings"]
+    assert len(ami_cfg["train_meetings"]) == 134
+    assert len(ami_cfg["val_meetings"]) == 18
+    assert len(ami_cfg["test_meetings"]) == 16
 
 
 def test_ami_only_8ch_circular_filter(tmp_path: Path) -> None:
@@ -1276,3 +1355,233 @@ def test_predict_stitching_and_ckpt_selection(tmp_path: Path) -> None:
     assert stitched.shape == (450,)
     assert stitched.dtype == torch.int64
     _ = tmp_path
+
+
+def test_training_clamps_out_of_bounds_source_counts() -> None:
+    """Verifies training_step clamps 5+ speaker counts (e.g. AMI EN2001a/e) to max_sources."""
+    transform = _make_transform()
+    logmel = LogMel_Feature_Extractor(transform=transform, n_mels=16)
+    est = TransformerEstimator(
+        input_dim=logmel.feature_dim,
+        transform=transform,
+        max_sources=4,
+        num_input_channels=1,
+        causal=False,
+        chunk_size=3,
+        subsample=5,
+        embed_dim=16,
+        n_heads=2,
+        ff_inner=32,
+        n_layers=1,
+        dropout=0.0,
+    )
+    osc = OSCmodule(
+        transform=transform,
+        feature_extractor=logmel,
+        source_count_estimator=est,
+    )
+    osc.train()
+
+    # 16000 samples @ 160 hop -> 100 frames; include label 5 (> max_sources=4)
+    devices = ["cpu"]
+    if torch.cuda.is_available():
+        devices.append("cuda")
+
+    for device_str in devices:
+        device = torch.device(device_str)
+        osc = osc.to(device)
+        osc.zero_grad()
+
+        torch.manual_seed(42)
+        audio = torch.randn(2, 8, 16000, device=device)
+        raw_counts_0 = torch.randint(0, 5, (100,), dtype=torch.long, device=device)
+        raw_counts_0[20:40] = 5  # Mirrors AMI EN2001a / EN2001e 5-speaker segments
+        raw_counts_1 = torch.randint(0, 5, (100,), dtype=torch.long, device=device)
+        raw_counts_1[10:15] = 6
+
+        batch = {
+            "input": audio,
+            "time_lengths": torch.tensor([16000, 16000], dtype=torch.long, device=device),
+            "meta": {
+                "source_count": [raw_counts_0.clone(), raw_counts_1.clone()],
+                "scenario_id": ["EN2001a_0", "synthetic_6spk"],
+            },
+        }
+        clamped_batch = {
+            "input": audio,
+            "time_lengths": batch["time_lengths"],
+            "meta": {
+                "source_count": [
+                    raw_counts_0.clamp(min=0, max=4),
+                    raw_counts_1.clamp(min=0, max=4),
+                ],
+                "scenario_id": ["EN2001a_0", "synthetic_6spk"],
+            },
+        }
+
+        loss = osc.training_step(batch, idx=0)
+        assert torch.isfinite(loss)
+        loss.backward()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+        # Confirm raw meta targets were not mutated in-place
+        assert int(batch["meta"]["source_count"][0].max().item()) == 5
+        assert int(batch["meta"]["source_count"][1].max().item()) == 6
+
+        # Confirm loss equals passing pre-clamped 0..4 targets
+        osc.eval()
+        with torch.no_grad():
+            loss_unclamped_eval = osc.training_step(batch, idx=0)
+            loss_clamped_eval = osc.training_step(clamped_batch, idx=0)
+        assert torch.allclose(loss_unclamped_eval, loss_clamped_eval, atol=1e-6)
+        osc.train()
+
+
+def test_ami_single_speaker_index_caching_subset_and_missing_meeting_recovery(
+    tmp_path: Path,
+) -> None:
+    """Verifies vectorized solo-chunk scan, subset-separated cache, and missing-meeting recovery."""
+    from unittest.mock import patch
+    from muse_toolbox.data.components.dynamic_chunk_dataset import (
+        extract_single_speaker_chunk_starts,
+        get_single_speaker_index_filename,
+    )
+
+    # 1. Exact equivalence between vectorized scanner and reference while-loop (large & small GCD)
+    rng = np.random.default_rng(123)
+    for num_spk, length, chunk_w, hop_h in (
+        (4, 32000, 8000, 4000),
+        (5, 35000, 11200, 8000),
+        (3, 500, 101, 37),
+    ):
+        sad = np.zeros((num_spk, length), dtype=bool)
+        for spk in range(num_spk):
+            for seg_start in rng.integers(0, max(1, length - 50), size=6):
+                seg_len = int(rng.integers(20, max(21, chunk_w)))
+                sad[spk, seg_start : min(length, seg_start + seg_len)] = True
+
+        ref_starts: list[int] = []
+        s = 0
+        while s + chunk_w <= length:
+            sub = sad[:, s : s + chunk_w]
+            if sub.any(axis=-1).sum() == 1 and int((sub.sum(axis=0) == 1).sum()) >= chunk_w // 2:
+                ref_starts.append(s)
+            s += hop_h
+
+        vec_starts = extract_single_speaker_chunk_starts(sad, chunk_w, hop_h)
+        assert vec_starts == ref_starts
+
+    # 2. Separate cache filenames for only_8ch_circular=False vs True + cache reuse + missing meeting recovery
+    fs = 1000
+    n_samples = 4000  # 4.0 s -> chunk=2000, hop=1000 -> starts [0, 1000, 2000]
+    transform = _make_transform(fs=fs)
+
+    # Track calls and allow toggling speaker activity on regeneration
+    regenerate_silent: set[tuple[str, str]] = set()
+    get_meeting_calls: list[tuple[str, str]] = []
+
+    class _FakeAMIDatabase:
+        def __init__(self) -> None:
+            self.label_parser = MagicMock()
+            self.label_parser.get_config.return_value = {"parser": "fake_v1"}
+            self.last_channel_indices: list[int] = []
+
+        def get_meeting(self, meeting_id: str, array_id: str) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            get_meeting_calls.append((meeting_id, array_id))
+            num_mics = 10 if (meeting_id.startswith("TS") and array_id == "Array2") else 8
+            self.last_channel_indices = list(range(num_mics))
+            audio = torch.zeros(num_mics, n_samples, dtype=torch.float32)
+            spk_a = torch.zeros(n_samples, dtype=torch.bool)
+            if (meeting_id, array_id) not in regenerate_silent:
+                spk_a[:2500] = True  # Qualifying solo chunk at start=0
+            spk_b = torch.zeros(n_samples, dtype=torch.bool)
+            return audio, {"A": spk_a, "B": spk_b}
+
+    def _make_dm(only_8ch: bool) -> AMIDataModule:
+        return AMIDataModule(
+            database=_FakeAMIDatabase(),
+            train_meetings=["EN2001a", "TS3003a"],
+            val_meetings=["ES2003a"],
+            test_meetings=[],
+            chunk_length_s=2.0,
+            min_context_s=1.0,
+            train_items_per_epoch=4,
+            arrays=["Array1", "Array2"],
+            augmentation={"enabled": True, "augmentation_factor": 0.5, "prob_1spk": 1.0},
+            sampling_frequency=fs,
+            only_8ch_circular=only_8ch,
+            id="ami_cache_test",
+            data_dir=str(tmp_path),
+            transform=transform,
+            batch_size=2,
+            num_workers=0,
+            generation_config={},
+            seed=42,
+            reset=False,
+            acc_device="cpu",
+        )
+
+    precomp_root = tmp_path / "datasets" / "ami_cache_test"
+    all_idx_path = precomp_root / get_single_speaker_index_filename(fs, 2000, 1000)
+    circ8_idx_path = precomp_root / get_single_speaker_index_filename(
+        fs, 2000, 1000, subset_tag="8ch_circular"
+    )
+
+    # First run (all arrays): builds all-arrays files & index including TS3003a_Array2
+    dm_all = _make_dm(only_8ch=False)
+    dm_all.prepare_data()
+    assert all_idx_path.exists()
+    assert not circ8_idx_path.exists()
+    all_entries = set(np.load(all_idx_path).tolist())
+    assert "TS3003a_Array2_0" in all_entries
+    assert "EN2001a_Array1_0" in all_entries
+
+    # Second run (8ch circular): builds distinct _8ch_circular index without clobbering all-arrays index
+    get_meeting_calls.clear()
+    dm_8ch = _make_dm(only_8ch=True)
+    dm_8ch.prepare_data()
+    assert circ8_idx_path.exists()
+    assert get_meeting_calls == []  # All 8ch files already existed
+    circ8_entries = set(np.load(circ8_idx_path).tolist())
+    assert "EN2001a_Array1_0" in circ8_entries
+    assert "TS3003a_Array1_0" in circ8_entries
+    assert all("TS3003a_Array2" not in e for e in circ8_entries)
+    # Original all-arrays index remains intact
+    assert "TS3003a_Array2_0" in set(np.load(all_idx_path).tolist())
+
+    # Third run (repeat 8ch circular): skips BOTH get_meeting AND SAD index scanning
+    get_meeting_calls.clear()
+    dm_8ch_repeat = _make_dm(only_8ch=True)
+    with patch(
+        "muse_toolbox.data.datamodules.ami.extract_single_speaker_chunk_starts",
+        wraps=extract_single_speaker_chunk_starts,
+    ) as mock_scan:
+        dm_8ch_repeat.prepare_data()
+        assert mock_scan.call_count == 0
+    assert get_meeting_calls == []
+    dm_8ch_repeat.setup("fit")
+    assert "EN2001a_Array1" in dm_8ch_repeat.train_ds.single_speaker_dict
+    assert "TS3003a_Array2" not in dm_8ch_repeat.train_ds.single_speaker_dict
+
+    # Fourth run: delete one meeting's audio file while _8ch_circular index still exists ->
+    # must detect & recreate ONLY that meeting and refresh the single-speaker index!
+    deleted_audio = precomp_root / "train" / "EN2001a_Array1_audio.npy"
+    deleted_audio.unlink()
+    assert not deleted_audio.exists()
+    assert circ8_idx_path.exists()
+
+    get_meeting_calls.clear()
+    regenerate_silent.add(("EN2001a", "Array1"))
+    dm_8ch_recover = _make_dm(only_8ch=True)
+    with patch(
+        "muse_toolbox.data.datamodules.ami.extract_single_speaker_chunk_starts",
+        wraps=extract_single_speaker_chunk_starts,
+    ) as mock_scan:
+        dm_8ch_recover.prepare_data()
+        assert mock_scan.call_count == 3  # Rebuilt across 3 allowed 8ch train recordings
+    assert deleted_audio.exists()
+    assert get_meeting_calls == [("EN2001a", "Array1")]
+    recovered_entries = set(np.load(circ8_idx_path).tolist())
+    assert all("EN2001a_Array1" not in e for e in recovered_entries)
+    assert "TS3003a_Array1_0" in recovered_entries

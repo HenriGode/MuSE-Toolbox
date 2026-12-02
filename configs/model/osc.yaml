@@ -64,7 +64,7 @@ metrics_test:
     max_sources: ${dataset.generation_config.max_sources}
     stage: "test"
 
-compute_complexity_metrics: False
-check_causality: False
+compute_complexity_metrics: True
+check_causality: True
 permute_channels: False
 eval_stitch_mode: "auto" # "auto" uses "overlap_avg" when causal=false and "causal_burnin" when causal=true

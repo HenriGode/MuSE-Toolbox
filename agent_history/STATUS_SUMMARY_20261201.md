@@ -31,6 +31,11 @@ All phases (`Phase 1–6`) and Round 2 items (`#1–#18`) from [`BASELINE_AUDIT_
 - Synchronized [`journal3.tex`](../documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/journal3.tex) and [`J3bib.bib`](../documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/J3bib.bib) (`mcauliffe2017montreal`, `park2019specaugment`, `liu2020radam`) and compiled cleanly (`15 pages, 0 errors`).
 - Verified `26/26` unit tests (`test_audit_refactorings.py`, `test_cornell_baselines.py`, `test_feature_extractors.py`, `test_multi_dataset_eval.py`) plus [`tests/test_model_pipeline.py`](../tests/test_model_pipeline.py) across `brudex`, `pra_anf_circ_8ch`, and `ami`.
 
+### E. Follow-Up Operational & AMI Edge-Case Refinements (Post-`f535b8c`)
+- **Automated Hydra Run & Sweep Naming:** Added `build_run_name` / `register_hydra_resolvers()` ([`format_utils.py`](../src/muse_toolbox/utils/format_utils.py), [`main.py`](../scripts/main.py), [`wandb.yaml`](../configs/logger/wandb.yaml), [`default.yaml`](../configs/default.yaml)) and clean launch scripts (`run_ysera_tmux.sh`, `run_rosa_slurm.sh`, `scripts/prepare_ami.sh`).
+- **Chunk-Safe AMI Augmentation Index:** Tagged `single_speaker_index_<fs>Hz_chunk<N>_hop<H>.npy` with chunk/hop lengths and added on-demand `*_sad.npy` scanning fallback in [`dynamic_chunk_dataset.py`](../src/muse_toolbox/data/components/dynamic_chunk_dataset.py).
+- **AMI Corpus Edge Cases (`IS1003b`/`IS1007d` & `TS3009d_Array2`):** Omitted `IS1003b` and `IS1007d` from `train_meetings` in [`ami.yaml`](../configs/dataset/ami.yaml) (`134` usable train meetings, `79.65 h`), updated [`AMIDatabase.get_meeting`](../src/muse_toolbox/data/databases/ami.py) to skip empty/unreadable channel WAVs (recovering `TS3009d_Array2` as 9 channels, $M \in \{4, 8, 9, 10\}$), stored `num_mics`/`channel_indices` in `*_meta.pt`, and synchronized `journal3.tex` + `PROJECT_OVERVIEW.md`.
+
 ---
 
 ## 2. Current State & Open / Deferred Items

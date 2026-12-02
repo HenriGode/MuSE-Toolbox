@@ -4,7 +4,7 @@
 **Authors:** Henri Gode and Simon Doclo (University of Oldenburg)  
 **Primary Specification & Draft Notes:** [`documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/journal3.tex`](../documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/journal3.tex)  
 **Writing Style Guidelines:** [`documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/scientific_writing_instructions.txt`](../documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/scientific_writing_instructions.txt)  
-**Last Updated:** 2026-11-13
+**Last Updated:** 2026-12-02
 
 ---
 
@@ -25,9 +25,9 @@ Generalization to arbitrary arrays is investigated along three complementary axe
 | :--- | :--- | :---: | :--- |
 | **Step 1** | **Discuss Project Idea** (with supervisor) | ✅ **Done** | Core scope and scientific questions established. |
 | **Step 2** | **Literature Review & Research Gap** (with supervisor) | ✅ **Done** | Completed; occasionally revisited for specific baseline mechanics (e.g., Cornell et al., TAC, FiLM). |
-| **Step 3** | **Detailed Execution Plan & Specification** (`journal3.tex`) | 🔄 **In Progress** | Sections 2, 3, and 5 finished; Sections 4 and 6 in progress. To be discussed with supervisor once complete. |
-| **Step 4** | **Codebase Implementation & Validation** (`MuSE-Toolbox`) | 🔄 **In Progress** | Data pipeline, features, and sanity tests done; multi-channel architecture & feature fusion refactoring in progress. |
-| **Step 5** | **Running Experiments** (Training & Evaluation Matrix) | ⏳ **Not Started** | Starts once Step 3 & Step 4 are completed and verified. |
+| **Step 3** | **Detailed Execution Plan & Specification** (`journal3.tex`) | 🔄 **In Progress** | Finished for Cornell baselines (Sections 2, 3, 5 complete); still open for proposed multi-channel/geometry architectures (Sections 4 & 6). |
+| **Step 4** | **Codebase Implementation & Validation** (`MuSE-Toolbox`) | 🔄 **In Progress** | Finished for Cornell 3-way baselines, AMI data pipeline, and profiling/causality diagnostics; still open for proposed multi-channel/geometry architectures. |
+| **Step 5** | **Running Experiments** (Training & Evaluation Matrix) | 🔄 **In Progress** | Started with Cornell baseline experimental runs on AMI while Steps 3 & 4 remain open for the proposed architectures. |
 | **Step 6** | **Evaluating Results & Research Story** (with supervisor) | ⏳ **Not Started** | Analyze ablations and zero-shot generalization results. |
 | **Step 7** | **Writing Final Paper Draft & Supervisor Feedback** | ⏳ **Not Started** | Distill `journal3.tex` notes and experimental findings into final IEEE manuscript. |
 
@@ -52,7 +52,7 @@ We intentionally execute **Step 3 (`journal3.tex` notes)** and **Step 4 (Code Im
   2. **`Rand8` (Synthetic PRA-ANF):** Fixed 8-ch randomized planar array uniformly distributed within a $20\text{ cm} \times 20\text{ cm}$ square area ($2\text{ cm}$ minimum inter-microphone spacing).
   3. **`Rand3-8` (Synthetic PRA-ANF, Zero-Storage Dynamic Subsampling):** Shares precomputed `Rand8` scenarios on disk (`precomputed_id`) and dynamically subsamples $M \in \{3, \dots, 8\}$ microphones with uniform probability $1/6$ (`mic_count_probs`, supporting arbitrary probabilities over $1..8$ summing to $1.0$). Samples `(num_mics, mic_indices)` randomly per training chunk and deterministically once per recording in `val`/`test`, propagating `num_mics` and `mic_indices` into metadata and CSV results for $M$-stratified evaluation.
   4. **`BRUDEX` (Measured RIRs & Noise):** Dummy head BTE + in-ear microphones ($M \in \{2, \dots, 6\}$ across 8 configurations), low reverberation ($RT_{60} \approx 310\text{ ms}$), shared 8 train/val DOAs (`[-150, -120, -90, -30, 60, 90, 150, 180]`), 4 completely disjoint test DOAs (`[0, 30, -60, 120]`), and disjoint noise splits (train: babble/white; val: babble; test: cafeteria). Acoustic power ground truth ($-30\text{ dB}$ threshold on isolated clean speech, ignoring silences $< 1.0\text{ s}$).
-  5. **`AMI` (Real-World Meetings):** ~100 hours across Edinburgh, Idiap, and TNO rooms ($M \in \{4, 8, 10\}$ circular and linear arrays), official Full-corpus-ASR split, segment-level manual headset annotations (`segments.xml` in `ami_public_manual_1.6.2`). Uses Cornell's dynamic training augmentation: `100%` unique session duration in unaltered chunks ($5.0\text{ s}$ baseline; $7.0\text{ s}$ causal) plus `+70%` (`170%` total epoch duration) dynamic mixtures of $2\text{--}4$ length-weighted single-speaker chunks ($\ge 50\%$ solo speech) from the same meeting and array with relative Gaussian SIR shifts $\mathcal{N}(0, 4^2)\text{ dB} \in [-10, 10]\text{ dB}$ and peak scaling to $[0.5, 0.99]$ when peak $> 0.99$.
+  5. **`AMI` (Real-World Meetings):** ~100 hours across Edinburgh, Idiap, and TNO rooms ($M \in \{4, 8, 9, 10\}$ circular and linear arrays), official Full-corpus-ASR split excluding `IS1003b` and `IS1007d` (missing distant-array audio in the official AMI release, leaving `134 / 18 / 16` meetings = `79.65 h / 9.67 h / 9.06 h`) and retaining `TS3009d_Array2` as 9 channels (empty 44-byte channel `09` skipped), segment-level manual headset annotations (`segments.xml` in `ami_public_manual_1.6.2`). Uses Cornell's dynamic training augmentation: `100%` unique session duration in unaltered chunks ($5.0\text{ s}$ baseline; $7.0\text{ s}$ causal) plus `+70%` (`170%` total epoch duration) dynamic mixtures of $2\text{--}4$ length-weighted single-speaker chunks ($\ge 50\%$ solo speech) from the same meeting and array with relative Gaussian SIR shifts $\mathcal{N}(0, 4^2)\text{ dB} \in [-10, 10]\text{ dB}$ and peak scaling to $[0.5, 0.99]$ when peak $> 0.99$.
 * **Single-Channel & Multi-Channel Channel-Handling Protocol:**
   * *Single-channel models:* Train on all available microphones by randomly sampling 1 channel per training chunk over the `100%` (or `170%`) session-duration epoch, validate on 1 deterministic-random microphone per recording, and test exhaustively across every individual microphone channel (`{key}_ch0 .. {key}_ch{M-1}`).
   * *Multi-channel baselines:* Keep fixed ascending channel ordering matching training and testing (`permute_channels: false`). Random channel-order permutation (with synchronized `mic_pos` permutation) and sub-array training for general geometry-agnostic/informed models are deferred until after baseline reproduction.
@@ -82,7 +82,7 @@ We intentionally execute **Step 3 (`journal3.tex` notes)** and **Step 4 (Code Im
 
 ## 4. Where We Are Right Now (Current State & Open Implementation Gaps)
 
-We are currently in the middle of **coupled Steps 3 & 4**, transitioning from **Feature Extraction (Section 3)** to **Proposed Architecture / Model Design (Section 4)** and its corresponding Python implementation.
+We have started **Step 5 (Running Experiments)** with the first full Cornell baseline runs on AMI, while **coupled Steps 3 & 4** remain **In Progress** (finished for the Cornell baselines, still open for our proposed multi-channel/geometry architectures).
 
 ### Current Gaps Between Planned Design and Codebase
 

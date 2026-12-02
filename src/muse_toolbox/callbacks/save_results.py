@@ -1,5 +1,6 @@
 """Callback for saving aggregated and per-dataset test metrics to CSV."""
 
+import json
 import logging
 import os
 from typing import Any, cast
@@ -9,10 +10,71 @@ import torch
 from lightning.pytorch import Callback, LightningModule, Trainer
 from torchmetrics import MetricCollection
 
+from muse_toolbox.callbacks.profile_utils import (
+    log_summary_dict,
+    sync_combined_end_to_end_latency,
+)
 from muse_toolbox.metrics.base_metric import BaseMetric
 from muse_toolbox.models.base_model import BaseLitModel
 
 log = logging.getLogger(__name__)
+
+
+def save_system_profile(
+    trainer: Trainer, pl_module: LightningModule, out_dir: str
+) -> None:
+    """Saves complexity, causality, and algorithmic latency metrics to JSON and CSV.
+
+    Writes ``system_profile.json`` and a 1-row flat ``system_profile.csv`` inside
+    ``out_dir``, and refreshes logger summary keys (such as training peak VRAM
+    and combined end-to-end latency).
+
+    Args:
+        trainer (Trainer): Active PyTorch Lightning trainer.
+        pl_module (LightningModule): Active PyTorch Lightning module.
+        out_dir (str): Destination directory (e.g., ``<output_dir>/test/results``).
+    """
+    comp = getattr(pl_module, "complexity_metrics", None)
+    caus = getattr(pl_module, "causality_metrics", None)
+    comp_dict = dict(comp) if isinstance(comp, dict) and comp else None
+    caus_dict = dict(caus) if isinstance(caus, dict) and caus else None
+
+    if comp_dict is None and caus_dict is None:
+        return
+
+    sync_combined_end_to_end_latency(pl_module)
+    if isinstance(getattr(pl_module, "complexity_metrics", None), dict):
+        comp_dict = dict(getattr(pl_module, "complexity_metrics"))
+        log_summary_dict(trainer, "complexity", comp_dict)
+    if isinstance(getattr(pl_module, "causality_metrics", None), dict):
+        caus_dict = dict(getattr(pl_module, "causality_metrics"))
+        log_summary_dict(trainer, "causality", caus_dict)
+
+    os.makedirs(out_dir, exist_ok=True)
+    model_name = str(getattr(pl_module, "model_name", pl_module.__class__.__name__))
+
+    payload: dict[str, Any] = {
+        "model_name": model_name,
+        "complexity": comp_dict or {},
+        "causality_and_latency": caus_dict or {},
+    }
+    json_path = os.path.join(out_dir, "system_profile.json")
+    with open(json_path, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, indent=2)
+
+    flat_row: dict[str, Any] = {"model_name": model_name}
+    if caus_dict:
+        for key, val in caus_dict.items():
+            if isinstance(val, (bool, int, float, str)):
+                flat_row[key] = val
+    if comp_dict:
+        for key, val in comp_dict.items():
+            if isinstance(val, (bool, int, float, str)):
+                flat_row[key] = val
+
+    csv_path = os.path.join(out_dir, "system_profile.csv")
+    pd.DataFrame([flat_row]).to_csv(csv_path, index=False)
+    log.info(f"Saved system profile to {json_path} and {csv_path}")
 
 
 def _extract_collection_dataframe(
@@ -185,6 +247,23 @@ class SaveTestResultsCallback(Callback):
         super().__init__()
         self.save_dir = save_dir
 
+    def _resolve_results_dir(self, trainer: Trainer, split_folder: str) -> str:
+        """Resolves the results directory from ``save_dir``, Hydra, or trainer root."""
+        if self.save_dir is not None:
+            return str(self.save_dir)
+        try:
+            from hydra.core.hydra_config import HydraConfig
+
+            base_dir = HydraConfig.get().runtime.output_dir
+        except Exception:
+            base_dir = trainer.default_root_dir
+        return os.path.join(str(base_dir), split_folder, "results")
+
+    def on_fit_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        """Persists complexity and causality profile after training (covers test=False runs)."""
+        out_dir = self._resolve_results_dir(trainer, split_folder="train")
+        save_system_profile(trainer, pl_module, out_dir)
+
     def on_test_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Aggregates per-dataset and combined test metrics, logs them, and writes CSVs.
 
@@ -217,26 +296,15 @@ class SaveTestResultsCallback(Callback):
             prefixed_metrics, sync_dist=True, add_dataloader_idx=False
         )
 
-        # 2. Resolve output directory
-        if self.save_dir is None:
-            try:
-                from hydra.core.hydra_config import HydraConfig
-
-                base_dir = HydraConfig.get().runtime.output_dir
-            except Exception:
-                base_dir = trainer.default_root_dir
-
-            split_folder = "test"
-            if trainer.validating:
-                split_folder = "val"
-            elif trainer.training:
-                split_folder = "train"
-
-            out_dir = os.path.join(str(base_dir), split_folder, "results")
-        else:
-            out_dir = str(self.save_dir)
-
+        # 2. Resolve output directory and save system complexity/causality profile
+        split_folder = "test"
+        if trainer.validating:
+            split_folder = "val"
+        elif trainer.training:
+            split_folder = "train"
+        out_dir = self._resolve_results_dir(trainer, split_folder=split_folder)
         os.makedirs(out_dir, exist_ok=True)
+        save_system_profile(trainer, pl_module, out_dir)
 
         # 3. Extract and save per-dataset and combined per-scenario DataFrames
         per_dataset_dfs: list[pd.DataFrame] = []
@@ -316,13 +384,7 @@ class SaveTestResultsCallback(Callback):
             model.reset_test_metrics()
             return
 
-        # 5. Attach complexity metrics if they exist
-        complexity_metrics = getattr(pl_module, "complexity_metrics", None)
-        if isinstance(complexity_metrics, dict):
-            for key, value in complexity_metrics.items():
-                combined_df[key] = value
-
-        # 5b. Save stratified per-num_mics summary CSV for multi-mic / subsampled datasets
+        # 5. Save stratified per-num_mics summary CSV for multi-mic / subsampled datasets
         num_mics_rows: list[dict[str, Any]] = []
         if model.test_metric_collections:
             for ds_name, collection in model.test_metric_collections.items():

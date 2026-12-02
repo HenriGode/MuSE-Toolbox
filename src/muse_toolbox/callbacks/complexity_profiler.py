@@ -1,213 +1,492 @@
-"""Callback for computing model complexity metrics via PyTorch Profiler."""
+"""Callback for profiling model parameters, exact FLOPs/MACs, latency, RTF, and memory."""
 
+import gc
 import logging
+import math
+import time
+import tracemalloc
+from typing import Any
+
+import numpy as np
 import torch
-import wandb
-from lightning.pytorch import Callback, Trainer, LightningModule
-from muse_toolbox.utils import format_flops, format_memory, format_parameters, format_time
+from lightning.pytorch import Callback, LightningModule, Trainer
+from torch.utils.flop_counter import FlopCounterMode
+
+from muse_toolbox.callbacks.profile_utils import (
+    is_callback_enabled,
+    log_summary_dict,
+    resolve_profile_context,
+    sync_combined_end_to_end_latency,
+)
+from muse_toolbox.utils.format_utils import (
+    format_flops,
+    format_memory,
+    format_parameters,
+    format_time,
+)
 
 log = logging.getLogger(__name__)
 
 
-class ComplexityProfilerCallback(Callback):
-    """Computes and logs computational complexity (FLOPs, MACs, timings) for a model."""
+def _count_params(module: Any) -> int:
+    """Counts total parameters on an optional submodule."""
+    if module is None or not isinstance(module, torch.nn.Module):
+        return 0
+    return int(sum(p.numel() for p in module.parameters()))
 
-    def __init__(self, warmup_steps: int = 2, active_steps: int = 10) -> None:
-        """Initializes the complexity profiler.
+
+def _reset_stitch_state(pl_module: LightningModule, step_type: str = "predict") -> None:
+    """Resets sliding-window stitching state safely on the module if present."""
+    overlap_state = getattr(pl_module, "_eval_overlap_state", None)
+    if isinstance(overlap_state, dict) and step_type in overlap_state:
+        overlap_state[step_type] = None
+
+
+def _build_sequential_chunk_batches(
+    num_chunks: int,
+    num_channels: int,
+    num_samples: int,
+    hop_samples: int,
+    device: torch.device,
+) -> list[dict[str, Any]]:
+    """Builds consecutive sliding-window chunks (batch_size=1) from one recording."""
+    total_len = num_samples + max(0, num_chunks - 1) * hop_samples
+    recording = torch.randn(1, num_channels, total_len, device=device) * 0.2
+    mic_lengths = torch.tensor([num_channels], dtype=torch.long, device=device)
+    time_lengths = torch.tensor([num_samples], dtype=torch.long, device=device)
+
+    batches: list[dict[str, Any]] = []
+    for k in range(num_chunks):
+        start_sample = k * hop_samples
+        chunk_audio = recording[:, :, start_sample : start_sample + num_samples].contiguous()
+        batches.append(
+            {
+                "input": chunk_audio,
+                "mic_lengths": mic_lengths,
+                "time_lengths": time_lengths,
+                "meta": {
+                    "recording_id": ["__profile_rec__"],
+                    "start_sample": [start_sample],
+                    "hop_samples": [hop_samples],
+                    "is_last_chunk": [k == num_chunks - 1],
+                },
+            }
+        )
+    return batches
+
+
+def _run_stitched_inference_step(
+    pl_module: LightningModule, batch: dict[str, Any]
+) -> Any:
+    """Executes one inference forward pass plus sliding-window stitching if supported."""
+    out = pl_module(batch)
+    prepare_fn = getattr(pl_module, "_prepare_eval_estimates_and_targets", None)
+    if callable(prepare_fn) and isinstance(out, dict):
+        return prepare_fn(out, "predict", dataloader_idx=0)
+    return out
+
+
+class ComplexityProfilerCallback(Callback):
+    """Profiles parameters, exact DNN + STFT FLOPs/MACs, stitched RTF, and peak memory."""
+
+    def __init__(
+        self,
+        warmup_steps: int = 2,
+        active_steps: int = 10,
+        cpu_warmup_steps: int = 1,
+        cpu_active_steps: int = 10,
+        eval_window_s: float | None = None,
+        default_num_channels: int = 8,
+        profile_cpu: bool = True,
+    ) -> None:
+        """Initializes the complexity profiler callback.
 
         Args:
-            warmup_steps (int): Number of warmup steps for the profiler. Default is 2.
-            active_steps (int): Number of active recording steps. Default is 10.
+            warmup_steps (int, optional): Warmup iterations before GPU stitched timing.
+                Defaults to ``2``.
+            active_steps (int, optional): Number of consecutive sliding-window chunks
+                of a single scenario timed for GPU inference latency. Defaults to ``10``.
+            cpu_warmup_steps (int, optional): Warmup iterations before CPU 1-thread
+                stitched timing. Defaults to ``1``.
+            cpu_active_steps (int, optional): Number of consecutive sliding-window
+                chunks of a single scenario timed for CPU 1-thread inference latency.
+                Defaults to ``10``.
+            eval_window_s (float | None, optional): Evaluation window duration in
+                seconds overriding the DataModule's ``eval_chunk_length_s``.
+                Defaults to ``None``.
+            default_num_channels (int, optional): Fallback microphone count if neither
+                model nor DataModule exposes it. Defaults to ``8``.
+            profile_cpu (bool, optional): Whether to benchmark single-thread CPU
+                inference latency and RTF. Defaults to ``True``.
         """
         super().__init__()
-        self.warmup_steps = warmup_steps
-        self.active_steps = active_steps
+        self.warmup_steps = max(0, int(warmup_steps))
+        self.active_steps = max(1, int(active_steps))
+        self.cpu_warmup_steps = max(0, int(cpu_warmup_steps))
+        self.cpu_active_steps = max(1, int(cpu_active_steps))
+        self.eval_window_s = eval_window_s
+        self.default_num_channels = int(default_num_channels)
+        self.profile_cpu = bool(profile_cpu)
+        self._has_profiled = False
+        self._train_peak_gpu_alloc_bytes = 0
+        self._train_peak_gpu_reserved_bytes = 0
 
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        """Triggers the complexity check before training starts."""
-        self._compute_complexity_metrics(pl_module)
+        """Profiles model complexity once at the start of training."""
+        self._compute_complexity_metrics(trainer, pl_module)
 
     def on_test_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        """Triggers the complexity check before testing starts."""
-        self._compute_complexity_metrics(pl_module)
+        """Profiles model complexity before testing if not yet executed."""
+        self._compute_complexity_metrics(trainer, pl_module)
 
-    def _compute_complexity_metrics(self, pl_module: LightningModule) -> None:
-        """
-        Computes and logs computational complexity for the model.
+    def on_train_epoch_start(
+        self, trainer: Trainer, pl_module: LightningModule
+    ) -> None:
+        """Resets CUDA peak memory stats at the beginning of epoch 0."""
+        if (
+            trainer.current_epoch == 0
+            and torch.cuda.is_available()
+            and pl_module.device.type == "cuda"
+        ):
+            torch.cuda.reset_peak_memory_stats(pl_module.device)
 
-        Args:
-            pl_module (LightningModule): The PyTorch Lightning module to profile.
-        """
-        if not torch.cuda.is_available():
-            log.info("CUDA not available, skipping GPU profiling.")
+    def on_train_epoch_end(
+        self, trainer: Trainer, pl_module: LightningModule
+    ) -> None:
+        """Tracks true training peak GPU memory across epochs."""
+        if not (torch.cuda.is_available() and pl_module.device.type == "cuda"):
+            return
+        alloc_peak = int(torch.cuda.max_memory_allocated(pl_module.device))
+        res_peak = int(torch.cuda.max_memory_reserved(pl_module.device))
+        self._train_peak_gpu_alloc_bytes = max(
+            self._train_peak_gpu_alloc_bytes, alloc_peak
+        )
+        self._train_peak_gpu_reserved_bytes = max(
+            self._train_peak_gpu_reserved_bytes, res_peak
+        )
 
-        # Safely check if complexity metrics are disabled via model hyperparameters
-        compute_complexity = getattr(pl_module, "compute_complexity_metrics", None)
-        if compute_complexity is None and hasattr(pl_module, "hparams"):
-            compute_complexity = pl_module.hparams.get("compute_complexity_metrics", True)
-        if compute_complexity is None:
-            compute_complexity = True
+        comp = getattr(pl_module, "complexity_metrics", None)
+        if isinstance(comp, dict):
+            comp["gpu_train_peak_alloc_mb"] = self._train_peak_gpu_alloc_bytes / (
+                1024.0**2
+            )
+            comp["gpu_train_peak_reserved_mb"] = self._train_peak_gpu_reserved_bytes / (
+                1024.0**2
+            )
+            log_summary_dict(trainer, "complexity", comp)
 
-        if not compute_complexity:
-            log.info("Complexity profiling disabled for this model (compute_complexity_metrics=False).")
+    def _compute_complexity_metrics(
+        self, trainer: Trainer | None, pl_module: LightningModule
+    ) -> None:
+        """Measures parameters, FLOPs/MACs, CPU/GPU latency, RTF, and memory."""
+        if self._has_profiled:
+            return
+        if not is_callback_enabled(
+            pl_module, "compute_complexity_metrics", default=True
+        ):
+            log.info(
+                "Complexity profiling disabled for this model "
+                "(compute_complexity_metrics=False)."
+            )
+            self._has_profiled = True
             return
 
-        log.info("Computing complexity metrics...")
-
-        # Basic Model & Input Setup
-        total_params = sum(p.numel() for p in pl_module.parameters() if p.requires_grad)
-        num_channels = int(getattr(pl_module, "num_mics", None) or 2)
-        fs = int(getattr(pl_module, "fs", 16000))
-        input_len = 1 * fs  # 1 second signal
-
-        schedule = torch.profiler.schedule(
-            wait=1, warmup=self.warmup_steps, active=self.active_steps, repeat=1
+        ctx = resolve_profile_context(
+            trainer=trainer,
+            pl_module=pl_module,
+            eval_window_s=self.eval_window_s,
+            default_num_channels=self.default_num_channels,
         )
+        num_channels: int = ctx["num_channels"]
+        fs: int = ctx["fs"]
+        hop_length: int = ctx["hop_length"]
+        nfft: int = ctx["nfft"]
+        eval_window_s: float = ctx["eval_window_s"]
+        eval_hop_s: float = ctx["eval_hop_s"]
+        num_samples: int = ctx["num_samples"]
+
+        log.info(
+            "Profiling computational complexity (window=%.2fs, hop=%.2fs, M=%d, fs=%d Hz)...",
+            eval_window_s,
+            eval_hop_s,
+            num_channels,
+            fs,
+        )
+
+        # 1. Parameter counts and static weight memory
+        total_params = int(sum(p.numel() for p in pl_module.parameters()))
+        trainable_params = int(
+            sum(p.numel() for p in pl_module.parameters() if p.requires_grad)
+        )
+        fe_params = _count_params(getattr(pl_module, "feature_extractor", None))
+        cond_fe_params = _count_params(
+            getattr(pl_module, "cond_feature_extractor", None)
+        )
+        est_obj = getattr(pl_module, "source_count_estimator", None) or getattr(
+            pl_module, "rtf_estimator", None
+        )
+        est_params = _count_params(est_obj)
+        model_weights_fp32_mb = total_params * 4.0 / (1024.0**2)
+        model_weights_fp16_mb = total_params * 2.0 / (1024.0**2)
+
         original_device = pl_module.device
         original_mode = pl_module.training
+        original_num_threads = torch.get_num_threads()
         pl_module.eval()
 
-        # --- CPU Profiling ---
-        original_num_threads = torch.get_num_threads()
-        torch.set_num_threads(1)
-        pl_module.to("cpu")
+        dnn_flops_per_window = 0
+        stft_flops_per_window = 0
+        cpu_times_ms: list[float] = []
+        cpu_infer_peak_alloc_mb = 0.0
+        gpu_times_ms: list[float] = []
+        gpu_infer_peak_alloc_mb = 0.0
+        gpu_infer_peak_reserved_mb = 0.0
+        gpu_infer_activation_mb = 0.0
 
-        # Pre-allocate random tensor to avoid profiling randn overhead
-        cpu_audio = torch.randn(1, num_channels, input_len, device="cpu")
-        cpu_batch = {
-            "input": cpu_audio,
-            "mic_lengths": torch.tensor([num_channels], dtype=torch.long, device="cpu"),
-            "time_lengths": torch.tensor([input_len], dtype=torch.long, device="cpu"),
-            "meta": {},
+        try:
+            # 2. Exact DNN FLOPs (FlopCounterMode) + Analytical STFT FLOPs on CPU
+            pl_module.to("cpu")
+            eval_hop_samples = max(hop_length, int(round(eval_hop_s * fs)))
+            cpu_chunks = _build_sequential_chunk_batches(
+                num_chunks=max(self.cpu_active_steps, 1),
+                num_channels=num_channels,
+                num_samples=num_samples,
+                hop_samples=eval_hop_samples,
+                device=torch.device("cpu"),
+            )
+            cpu_batch = cpu_chunks[0]
+
+            with torch.no_grad():
+                _reset_stitch_state(pl_module, "predict")
+                with FlopCounterMode(display=False) as fc:
+                    _ = pl_module(cpu_batch)
+                dnn_flops_per_window = int(fc.get_total_flops())
+                _reset_stitch_state(pl_module, "predict")
+
+            tf = getattr(pl_module, "transform", None)
+            if tf is not None:
+                m_stft = (
+                    1
+                    if bool(getattr(pl_module, "is_single_channel_system", False))
+                    else num_channels
+                )
+                n_frames = num_samples // hop_length
+                stft_flops_per_window = int(
+                    round(
+                        float(m_stft)
+                        * float(n_frames)
+                        * (
+                            float(nfft)
+                            + 2.5 * float(nfft) * math.log2(max(2, int(nfft)))
+                        )
+                    )
+                )
+
+            # 3. Single-thread CPU sequential stitched inference timing & peak alloc
+            if self.profile_cpu:
+                torch.set_num_threads(1)
+                with torch.no_grad():
+                    for _ in range(self.cpu_warmup_steps):
+                        _reset_stitch_state(pl_module, "predict")
+                        _ = _run_stitched_inference_step(pl_module, cpu_batch)
+
+                    _reset_stitch_state(pl_module, "predict")
+                    was_tracing = tracemalloc.is_tracing()
+                    if not was_tracing:
+                        tracemalloc.start()
+                    else:
+                        tracemalloc.reset_peak()
+
+                    for chunk_batch in cpu_chunks:
+                        t0 = time.perf_counter()
+                        _ = _run_stitched_inference_step(pl_module, chunk_batch)
+                        t1 = time.perf_counter()
+                        cpu_times_ms.append((t1 - t0) * 1000.0)
+
+                    _reset_stitch_state(pl_module, "predict")
+                    _, peak_traced_bytes = tracemalloc.get_traced_memory()
+                    if not was_tracing:
+                        tracemalloc.stop()
+                    cpu_infer_peak_alloc_mb = float(peak_traced_bytes) / (1024.0**2)
+
+            # 4. GPU sequential stitched inference timing under trainer precision & peak VRAM
+            if torch.cuda.is_available():
+                cuda_device = (
+                    original_device
+                    if original_device.type == "cuda"
+                    else torch.device("cuda", 0)
+                )
+                precision_str = str(getattr(trainer, "precision", "32")) if trainer else "32"
+                use_amp = ("16" in precision_str) or ("bf16" in precision_str)
+                amp_dtype = torch.bfloat16 if "bf16" in precision_str else torch.float16
+
+                pl_module.to(cuda_device)
+                gpu_chunks = _build_sequential_chunk_batches(
+                    num_chunks=max(self.active_steps, 1),
+                    num_channels=num_channels,
+                    num_samples=num_samples,
+                    hop_samples=eval_hop_samples,
+                    device=cuda_device,
+                )
+                gpu_warmup_batch = gpu_chunks[0]
+
+                with torch.no_grad():
+                    with torch.amp.autocast(
+                        device_type="cuda", dtype=amp_dtype, enabled=use_amp
+                    ):
+                        for _ in range(self.warmup_steps):
+                            _reset_stitch_state(pl_module, "predict")
+                            _ = _run_stitched_inference_step(pl_module, gpu_warmup_batch)
+
+                        _reset_stitch_state(pl_module, "predict")
+                        torch.cuda.synchronize(cuda_device)
+                        static_alloc_bytes = int(
+                            torch.cuda.memory_allocated(cuda_device)
+                        )
+                        torch.cuda.reset_peak_memory_stats(cuda_device)
+
+                        for chunk_batch in gpu_chunks:
+                            ev_start = torch.cuda.Event(enable_timing=True)
+                            ev_end = torch.cuda.Event(enable_timing=True)
+                            ev_start.record()
+                            _ = _run_stitched_inference_step(pl_module, chunk_batch)
+                            ev_end.record()
+                            torch.cuda.synchronize(cuda_device)
+                            gpu_times_ms.append(float(ev_start.elapsed_time(ev_end)))
+
+                        _reset_stitch_state(pl_module, "predict")
+                        peak_alloc_bytes = int(
+                            torch.cuda.max_memory_allocated(cuda_device)
+                        )
+                        peak_res_bytes = int(
+                            torch.cuda.max_memory_reserved(cuda_device)
+                        )
+                        gpu_infer_peak_alloc_mb = peak_alloc_bytes / (1024.0**2)
+                        gpu_infer_peak_reserved_mb = peak_res_bytes / (1024.0**2)
+                        gpu_infer_activation_mb = max(
+                            0.0,
+                            (peak_alloc_bytes - static_alloc_bytes) / (1024.0**2),
+                        )
+        finally:
+            _reset_stitch_state(pl_module, "predict")
+            torch.set_num_threads(original_num_threads)
+            pl_module.to(original_device)
+            pl_module.train(original_mode)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        total_flops_per_window = dnn_flops_per_window + stft_flops_per_window
+        total_macs_per_window = float(total_flops_per_window) / 2.0
+        overlap_factor = float(eval_window_s) / float(eval_hop_s)
+
+        dnn_gflops_per_sec = (float(dnn_flops_per_window) / 1e9) / eval_window_s
+        stft_gflops_per_sec = (float(stft_flops_per_window) / 1e9) / eval_window_s
+        gflops_per_sec = (float(total_flops_per_window) / 1e9) / eval_window_s
+        gmacs_per_sec = (total_macs_per_window / 1e9) / eval_window_s
+        gflops_per_sec_effective = gflops_per_sec * overlap_factor
+        gmacs_per_sec_effective = gmacs_per_sec * overlap_factor
+
+        cpu_arr = np.asarray(cpu_times_ms, dtype=np.float64)
+        cpu_1t_time_ms_mean = float(cpu_arr.mean()) if cpu_arr.size else 0.0
+        cpu_1t_time_ms_p50 = float(np.percentile(cpu_arr, 50)) if cpu_arr.size else 0.0
+        cpu_1t_time_ms_p95 = float(np.percentile(cpu_arr, 95)) if cpu_arr.size else 0.0
+        cpu_stitched_audio_s = (
+            eval_window_s + max(0, int(cpu_arr.size) - 1) * eval_hop_s
+            if cpu_arr.size
+            else 0.0
+        )
+        rtf_cpu_1t = (cpu_1t_time_ms_mean / 1000.0) / eval_window_s
+        rtf_cpu_1t_effective = (cpu_1t_time_ms_mean / 1000.0) / eval_hop_s
+        rtf_cpu_1t_stitched = (
+            (float(cpu_arr.sum()) / 1000.0) / cpu_stitched_audio_s
+            if cpu_stitched_audio_s > 0.0
+            else 0.0
+        )
+
+        gpu_arr = np.asarray(gpu_times_ms, dtype=np.float64)
+        gpu_time_ms_mean = float(gpu_arr.mean()) if gpu_arr.size else 0.0
+        gpu_time_ms_p50 = float(np.percentile(gpu_arr, 50)) if gpu_arr.size else 0.0
+        gpu_time_ms_p95 = float(np.percentile(gpu_arr, 95)) if gpu_arr.size else 0.0
+        gpu_stitched_audio_s = (
+            eval_window_s + max(0, int(gpu_arr.size) - 1) * eval_hop_s
+            if gpu_arr.size
+            else 0.0
+        )
+        rtf_gpu = (gpu_time_ms_mean / 1000.0) / eval_window_s
+        rtf_gpu_effective = (gpu_time_ms_mean / 1000.0) / eval_hop_s
+        rtf_gpu_stitched = (
+            (float(gpu_arr.sum()) / 1000.0) / gpu_stitched_audio_s
+            if gpu_stitched_audio_s > 0.0
+            else 0.0
+        )
+
+        complexity_metrics: dict[str, Any] = {
+            "num_channels": int(num_channels),
+            "eval_window_s": float(eval_window_s),
+            "eval_hop_s": float(eval_hop_s),
+            "overlap_factor": float(overlap_factor),
+            "cpu_stitched_chunks": int(cpu_arr.size),
+            "gpu_stitched_chunks": int(gpu_arr.size),
+            "total_params": total_params,
+            "trainable_params": trainable_params,
+            "feature_extractor_params": fe_params,
+            "cond_feature_extractor_params": cond_fe_params,
+            "estimator_params": est_params,
+            "model_weights_fp32_mb": model_weights_fp32_mb,
+            "model_weights_fp16_mb": model_weights_fp16_mb,
+            "dnn_gflops_per_sec": dnn_gflops_per_sec,
+            "stft_gflops_per_sec": stft_gflops_per_sec,
+            "gflops_per_sec": gflops_per_sec,
+            "gmacs_per_sec": gmacs_per_sec,
+            "gflops_per_sec_effective": gflops_per_sec_effective,
+            "gmacs_per_sec_effective": gmacs_per_sec_effective,
+            "cpu_1t_time_ms_mean": cpu_1t_time_ms_mean,
+            "cpu_1t_time_ms_p50": cpu_1t_time_ms_p50,
+            "cpu_1t_time_ms_p95": cpu_1t_time_ms_p95,
+            "rtf_cpu_1t": rtf_cpu_1t,
+            "rtf_cpu_1t_effective": rtf_cpu_1t_effective,
+            "rtf_cpu_1t_stitched": rtf_cpu_1t_stitched,
+            "cpu_infer_peak_alloc_mb": cpu_infer_peak_alloc_mb,
+            "gpu_time_ms_mean": gpu_time_ms_mean,
+            "gpu_time_ms_p50": gpu_time_ms_p50,
+            "gpu_time_ms_p95": gpu_time_ms_p95,
+            "rtf_gpu": rtf_gpu,
+            "rtf_gpu_effective": rtf_gpu_effective,
+            "rtf_gpu_stitched": rtf_gpu_stitched,
+            "gpu_infer_peak_alloc_mb": gpu_infer_peak_alloc_mb,
+            "gpu_infer_peak_reserved_mb": gpu_infer_peak_reserved_mb,
+            "gpu_infer_activation_mb": gpu_infer_activation_mb,
+            "gpu_train_peak_alloc_mb": self._train_peak_gpu_alloc_bytes / (1024.0**2),
+            "gpu_train_peak_reserved_mb": self._train_peak_gpu_reserved_bytes
+            / (1024.0**2),
         }
 
-        with torch.no_grad():
-            with torch.profiler.profile(
-                activities=[torch.profiler.ProfilerActivity.CPU],
-                schedule=schedule,
-                with_flops=True,
-                profile_memory=True,
-                record_shapes=False,
-            ) as prof_cpu:
-                for _ in range(1 + self.warmup_steps + self.active_steps):
-                    _ = pl_module(cpu_batch)
-                    prof_cpu.step()
+        setattr(pl_module, "complexity_metrics", complexity_metrics)
+        sync_combined_end_to_end_latency(pl_module)
+        log_summary_dict(trainer, "complexity", complexity_metrics)
 
-        prof_result_cpu = prof_cpu.key_averages()
-        torch.set_num_threads(original_num_threads)
-
-        # --- GPU Profiling ---
-        prof_result_gpu = None
-        if torch.cuda.is_available():
-            pl_module.to("cuda")
-            gpu_audio = cpu_audio.to("cuda")
-            gpu_batch = {
-                "input": gpu_audio,
-                "mic_lengths": torch.tensor(
-                    [num_channels], dtype=torch.long, device="cuda"
-                ),
-                "time_lengths": torch.tensor(
-                    [input_len], dtype=torch.long, device="cuda"
-                ),
-                "meta": {},
-            }
-            with torch.no_grad():
-                with torch.profiler.profile(
-                    activities=[
-                        torch.profiler.ProfilerActivity.CPU,
-                        torch.profiler.ProfilerActivity.CUDA,
-                    ],
-                    schedule=schedule,
-                ) as prof_gpu:
-                    for _ in range(1 + self.warmup_steps + self.active_steps):
-                        _ = pl_module(gpu_batch)
-                        prof_gpu.step()
-            prof_result_gpu = prof_gpu.key_averages()
-
-        # --- Aggregate Results ---
-        total_cpu_time_us = sum(item.cpu_time_total for item in prof_result_cpu)
-        inference_time_cpu_ms = (total_cpu_time_us / self.active_steps) / 1000.0
-
-        total_flops = sum(item.flops for item in prof_result_cpu) if prof_result_cpu else 0
-        total_macs = total_flops / 2
-        memory_used_bytes = sum(item.cpu_memory_usage for item in prof_result_cpu)
-
-        audio_len_s = input_len / fs
-        rtf_cpu = (inference_time_cpu_ms / 1000.0) / audio_len_s
-
-        inference_time_gpu_ms = 0.0
-        gpu_memory_used_bytes = 0
-        rtf_gpu = 0.0
-        if prof_result_gpu:
-            total_gpu_time_us = sum(item.self_device_time_total for item in prof_result_gpu)
-            inference_time_gpu_ms = (total_gpu_time_us / self.active_steps) / 1000.0
-            gpu_memory_used_bytes = sum(getattr(item, "device_memory_usage", 0) for item in prof_result_gpu)
-            rtf_gpu = (inference_time_gpu_ms / 1000.0) / audio_len_s
-
-        # --- Format and Print ---
-        try:
-            param_str = format_parameters(total_params)
-            mem_str = format_memory(memory_used_bytes)
-            gpu_mem_str = format_memory(gpu_memory_used_bytes)
-            flops_str = format_flops(total_flops)
-            macs_str = format_flops(total_macs)
-            cpu_time_str = format_time(inference_time_cpu_ms / 1000.0, detailed=True)
-            gpu_time_str = format_time(inference_time_gpu_ms / 1000.0, detailed=True)
-            audio_len_str = format_time(audio_len_s, detailed=True)
-        except (ImportError, AttributeError):
-            log.warning("Could not import formatting utilities. Printing raw values.")
-            param_str = str(total_params)
-            mem_str = f"{memory_used_bytes} B"
-            gpu_mem_str = f"{gpu_memory_used_bytes} B"
-            flops_str = str(total_flops)
-            macs_str = str(total_macs)
-            cpu_time_str = f"{inference_time_cpu_ms:.2f} ms"
-            gpu_time_str = f"{inference_time_gpu_ms:.2f} ms"
-            audio_len_str = f"{audio_len_s:.2f} s"
+        param_str = format_parameters(trainable_params)
+        wt_str = f"{model_weights_fp32_mb:.2f} MB (FP32)"
+        gflops_str = format_flops(gflops_per_sec * 1e9) + "/s"
+        gmacs_eff_str = format_flops(gmacs_per_sec_effective * 1e9) + "/s"
+        cpu_time_str = format_time(cpu_1t_time_ms_mean / 1000.0, detailed=True)
+        gpu_time_str = format_time(gpu_time_ms_mean / 1000.0, detailed=True)
+        gpu_mem_str = format_memory(int(gpu_infer_peak_alloc_mb * (1024.0**2)))
 
         table = f"""
-        +--------------------------------+-------------------------+
-        |    Computational Complexity    |          Value          |
-        +--------------------------------+-------------------------+
-        | Trainable Parameters           | {param_str:<23} |
-        | Audio Duration                 | {audio_len_str:<23} |
-        | Inference Time (CPU)           | {cpu_time_str:<23} |
-        | Inference Time (GPU)           | {gpu_time_str:<23} |
-        | Real-Time Factor (CPU)         | {rtf_cpu:<23.4f} |
-        | Real-Time Factor (GPU)         | {rtf_gpu:<23.4f} |
-        | Memory Usage (CPU)             | {mem_str:<23} |
-        | Memory Usage (GPU)             | {gpu_mem_str:<23} |
-        | GFLOPs                         | {flops_str:<23} |
-        | GMACs                          | {macs_str:<23} |
-        +--------------------------------+-------------------------+
+        +-----------------------------------------+-------------------------+
+        |        Computational Complexity         |          Value          |
+        +-----------------------------------------+-------------------------+
+        | Trainable Parameters                    | {param_str:<23} |
+        | Weight Footprint                        | {wt_str:<23} |
+        | Window / Hop / Channels                 | {f"{eval_window_s:.1f}s / {eval_hop_s:.1f}s / M={num_channels}":<23} |
+        | Compute Rate (Total)                    | {gflops_str:<23} |
+        | Compute Rate (Effective MACs/s)         | {gmacs_eff_str:<23} |
+        | CPU (1T) Mean Time / RTF / Eff. RTF     | {f"{cpu_time_str} / {rtf_cpu_1t:.4f} / {rtf_cpu_1t_effective:.4f}":<23} |
+        | GPU Mean Time / RTF / Eff. RTF          | {f"{gpu_time_str} / {rtf_gpu:.4f} / {rtf_gpu_effective:.4f}":<23} |
+        | GPU Infer Peak Alloc / Act. MB          | {f"{gpu_mem_str} / {gpu_infer_activation_mb:.2f} MB":<23} |
+        +-----------------------------------------+-------------------------+
         """
         log.info("\n" + table)
-
-        # Store in model for CSV saving compatibility, if needed
-        setattr(pl_module, "complexity_metrics", {
-            "total_params": total_params,
-            "inference_time_cpu_ms": inference_time_cpu_ms,
-            "inference_time_gpu_ms": inference_time_gpu_ms,
-            "rtf_cpu": rtf_cpu,
-            "rtf_gpu": rtf_gpu,
-            "memory_used_bytes": memory_used_bytes,
-            "gpu_memory_used_bytes": gpu_memory_used_bytes,
-            "gflops": total_flops / 1e9,
-            "gmacs": total_macs / 1e9,
-        })
-
-        if wandb.run:
-            wandb.run.summary["complexity/total_params"] = total_params
-            wandb.run.summary["complexity/inference_time_cpu_ms"] = inference_time_cpu_ms
-            wandb.run.summary["complexity/inference_time_gpu_ms"] = inference_time_gpu_ms
-            wandb.run.summary["complexity/rtf_cpu"] = rtf_cpu
-            wandb.run.summary["complexity/rtf_gpu"] = rtf_gpu
-            wandb.run.summary["complexity/memory_used_bytes"] = memory_used_bytes
-            wandb.run.summary["complexity/gpu_memory_used_bytes"] = gpu_memory_used_bytes
-            wandb.run.summary["complexity/gflops"] = total_flops / 1e9
-            wandb.run.summary["complexity/gmacs"] = total_macs / 1e9
-
-        pl_module.to(original_device)
-        
-        # Restore original training mode
-        pl_module.train(original_mode)
+        self._has_profiled = True

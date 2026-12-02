@@ -1,6 +1,9 @@
 import hashlib
 import logging
+import math
+import os
 import random
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -15,23 +18,141 @@ log = logging.getLogger(__name__)
 
 
 def get_single_speaker_index_filename(
-    fs: int, chunk_samples: int, hop_samples: int
+    fs: int,
+    chunk_samples: int,
+    hop_samples: int,
+    subset_tag: str | None = None,
 ) -> str:
-    """Returns the chunk-specific filename for the AMI single-speaker index.
+    """Returns the chunk- and subset-specific filename for the single-speaker index.
 
-    Encoding ``fs``, ``chunk_samples``, and ``hop_samples`` ensures that switching
-    chunk durations or overlaps (e.g., 5.0 s / 2.5 s non-causal vs. 7.0 s / 2.0 s
-    causal) never loads or overwrites an incompatible index file.
+    Encoding ``fs``, ``chunk_samples``, ``hop_samples``, and an optional ``subset_tag``
+    (e.g., ``"8ch_circular"``) ensures that switching chunk durations, overlaps, or
+    array subsets never loads or overwrites an incompatible cached index file.
 
     Args:
         fs (int): Sampling frequency in Hz.
         chunk_samples (int): Training chunk length in samples.
         hop_samples (int): Sliding stride in samples used to scan solo chunks.
+        subset_tag (str | None, optional): Optional subset identifier appended to the
+            filename (e.g., ``"8ch_circular"``). Defaults to ``None``.
 
     Returns:
         str: Filename relative to the precomputed dataset root directory.
     """
-    return f"single_speaker_index_{int(fs)}Hz_chunk{int(chunk_samples)}_hop{int(hop_samples)}.npy"
+    base = f"single_speaker_index_{int(fs)}Hz_chunk{int(chunk_samples)}_hop{int(hop_samples)}"
+    if subset_tag:
+        return f"{base}_{subset_tag}.npy"
+    return f"{base}.npy"
+
+
+def extract_single_speaker_chunk_starts(
+    sad_array: np.ndarray,
+    chunk_samples: int,
+    hop_samples: int,
+) -> list[int]:
+    """Extracts start sample indices of single-speaker chunks via vectorized sums.
+
+    A sliding window ``[start, start + chunk_samples)`` stepped by ``hop_samples`` is
+    selected if and only if exactly one speaker is active anywhere in the window and
+    that speaker is active for at least ``chunk_samples // 2`` samples.
+
+    Args:
+        sad_array (np.ndarray): Boolean speaker activity array of shape
+            ``(num_speakers, num_samples)``.
+        chunk_samples (int): Window length in samples.
+        hop_samples (int): Stride between consecutive candidate windows in samples.
+
+    Returns:
+        list[int]: Sorted start sample indices of qualifying single-speaker chunks.
+
+    Raises:
+        ValueError: If ``chunk_samples`` or ``hop_samples`` is not strictly positive.
+    """
+    if chunk_samples <= 0 or hop_samples <= 0:
+        raise ValueError(
+            f"chunk_samples and hop_samples must be > 0, got "
+            f"chunk_samples={chunk_samples}, hop_samples={hop_samples}."
+        )
+    if sad_array.ndim != 2:
+        return []
+
+    num_speakers, length = int(sad_array.shape[0]), int(sad_array.shape[1])
+    if num_speakers == 0 or length < chunk_samples:
+        return []
+
+    min_active = chunk_samples // 2
+    block_size = math.gcd(chunk_samples, hop_samples)
+
+    if block_size >= 64:
+        n_blocks = length // block_size
+        w_blocks = chunk_samples // block_size
+        h_blocks = hop_samples // block_size
+        usable = n_blocks * block_size
+        # Sum boolean activity over GCD blocks in C before computing tiny prefix sums.
+        block_sums = (
+            np.asarray(sad_array[:, :usable], dtype=np.bool_)
+            .reshape(num_speakers, n_blocks, block_size)
+            .sum(axis=-1, dtype=np.int64)
+        )
+        prefix = np.empty((num_speakers, n_blocks + 1), dtype=np.int64)
+        prefix[:, 0] = 0
+        np.cumsum(block_sums, axis=1, out=prefix[:, 1:])
+
+        starts_b = np.arange(0, n_blocks - w_blocks + 1, h_blocks, dtype=np.int64)
+        win_sums = prefix[:, starts_b + w_blocks] - prefix[:, starts_b]
+        active_speakers = (win_sums > 0).sum(axis=0)
+        total_active = win_sums.sum(axis=0)
+        valid_mask = (active_speakers == 1) & (total_active >= min_active)
+        return (starts_b[valid_mask] * block_size).tolist()
+
+    # Exact fallback for small GCDs: accumulate speaker-by-speaker to keep peak RAM low.
+    starts = np.arange(0, length - chunk_samples + 1, hop_samples, dtype=np.int64)
+    active_speakers = np.zeros(starts.shape[0], dtype=np.int32)
+    total_active = np.zeros(starts.shape[0], dtype=np.int64)
+    cs_dtype = np.int32 if length < (1 << 31) else np.int64
+    prefix_1d = np.empty(length + 1, dtype=cs_dtype)
+    prefix_1d[0] = 0
+
+    for spk_idx in range(num_speakers):
+        np.cumsum(
+            np.asarray(sad_array[spk_idx], dtype=np.bool_),
+            dtype=cs_dtype,
+            out=prefix_1d[1:],
+        )
+        spk_win = prefix_1d[starts + chunk_samples] - prefix_1d[starts]
+        active_speakers += spk_win > 0
+        total_active += spk_win
+
+    valid_mask = (active_speakers == 1) & (total_active >= min_active)
+    return starts[valid_mask].tolist()
+
+
+def save_single_speaker_index(index_path: Path, chunks: list[str]) -> None:
+    """Atomically writes a single-speaker chunk index to a ``.npy`` file.
+
+    Args:
+        index_path (Path): Destination ``.npy`` file path.
+        chunks (list[str]): List of ``"{key}_{start_sample}"`` chunk identifiers.
+    """
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=index_path.parent,
+            prefix=f".{index_path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            np.save(tmp_file, np.array(chunks, dtype=str))
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, index_path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class DynamicChunkDataset(Dataset):
@@ -62,6 +183,7 @@ class DynamicChunkDataset(Dataset):
         mic_count_probs: Mapping[int, float] | None = None,
         single_channel_expansion: bool = False,
         seed: int = 777,
+        index_subset_tag: str | None = None,
     ) -> None:
         """Initializes the DynamicChunkDataset.
 
@@ -98,6 +220,9 @@ class DynamicChunkDataset(Dataset):
                 microphones on `"test"`. Defaults to ``False``.
             seed (int, optional): Base seed used for deterministic per-recording channel
                 selection on evaluation splits. Defaults to ``777``.
+            index_subset_tag (str | None, optional): Optional subset identifier appended
+                to the cached single-speaker augmentation index filename (e.g.,
+                ``"8ch_circular"``). Defaults to ``None``.
 
         Raises:
             ValueError: If the active hop duration `chunk_length_s - min_context_s`
@@ -137,6 +262,7 @@ class DynamicChunkDataset(Dataset):
         )
         self.single_channel_expansion = bool(single_channel_expansion)
         self.seed = int(seed)
+        self.index_subset_tag = index_subset_tag
 
         self.chunk_samples = int(round(self.chunk_length_s * self.fs))
         self.hop_samples = int(round((self.chunk_length_s - self.min_context_s) * self.fs))
@@ -354,7 +480,10 @@ class DynamicChunkDataset(Dataset):
             and self.split == "train"
         ):
             idx_filename = get_single_speaker_index_filename(
-                self.fs, self.chunk_samples, self.hop_samples
+                self.fs,
+                self.chunk_samples,
+                self.hop_samples,
+                subset_tag=self.index_subset_tag,
             )
             idx_path = self.data_dir.parent / idx_filename
             if idx_path.exists():
@@ -367,21 +496,15 @@ class DynamicChunkDataset(Dataset):
                 built_chunks: list[str] = []
                 for key in self.valid_keys:
                     sad_mmap = self.mmap_sad[key]
-                    length = int(sad_mmap.shape[-1])
-                    start_idx = 0
-                    while start_idx + self.chunk_samples <= length:
-                        chunk_sad = sad_mmap[:, start_idx : start_idx + self.chunk_samples]
-                        is_single_speaker_chunk = chunk_sad.any(axis=-1).sum() == 1
-                        chunk_counts = chunk_sad.sum(axis=0)
-                        if (
-                            np.sum(chunk_counts == 1) >= self.chunk_samples // 2
-                            and is_single_speaker_chunk
-                        ):
-                            built_chunks.append(f"{key}_{start_idx}")
-                        start_idx += self.hop_samples
+                    starts = extract_single_speaker_chunk_starts(
+                        sad_mmap, self.chunk_samples, self.hop_samples
+                    )
+                    built_chunks.extend(f"{key}_{start_idx}" for start_idx in starts)
                 self.single_speaker_index = built_chunks
-                if self.allowed_keys is None and built_chunks:
-                    np.save(idx_path, np.array(built_chunks, dtype=str))
+                if (
+                    self.allowed_keys is None or self.index_subset_tag is not None
+                ) and built_chunks:
+                    save_single_speaker_index(idx_path, built_chunks)
                     log.info(
                         f"Saved {len(built_chunks)} single-speaker chunks to {idx_path}"
                     )

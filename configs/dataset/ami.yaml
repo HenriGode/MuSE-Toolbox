@@ -43,7 +43,9 @@ only_8ch_circular: false
 generation_config:
   max_sources: 4
 
-# Official AMI Full-corpus-ASR Split
+# Official AMI Full-corpus-ASR Split (134 train / 18 val / 16 test meetings;
+# IS1003b and IS1007d are omitted from the 136 official train meetings because
+# distant microphone-array recordings are missing in the official AMI release).
 train_meetings:
   - EN2001a
   - EN2001b
@@ -131,7 +133,6 @@ train_meetings:
   - IS1002c
   - IS1002d
   - IS1003a
-  - IS1003b
   - IS1003c
   - IS1003d
   - IS1004a
@@ -148,7 +149,6 @@ train_meetings:
   - IS1007a
   - IS1007b
   - IS1007c
-  - IS1007d
   - TS3005a
   - TS3005b
   - TS3005c

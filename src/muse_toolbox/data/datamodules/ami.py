@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -7,7 +8,9 @@ from torch.utils.data import Dataset
 from tqdm import tqdm
 
 from muse_toolbox.data.components.dynamic_chunk_dataset import (
+    extract_single_speaker_chunk_starts,
     get_single_speaker_index_filename,
+    save_single_speaker_index,
 )
 from muse_toolbox.data.datamodules.base_datamodule import BaseDataModule
 
@@ -122,6 +125,15 @@ class AMIDataModule(BaseDataModule):
             if self._is_allowed_meeting_array(meeting_id, array_id)
         }
 
+    def _get_index_subset_tag(self) -> str | None:
+        """Returns the subset tag used to namespace cached single-speaker indices.
+
+        Returns:
+            str | None: ``"8ch_circular"`` when restricted to 8-ch circular arrays,
+                otherwise ``None``.
+        """
+        return "8ch_circular" if self.only_8ch_circular else None
+
     def _get_scenario_generator_dataset(self, split: str) -> Dataset:
         """Instantiates ``DynamicChunkDataset`` for an AMI split with array filtering.
 
@@ -153,6 +165,7 @@ class AMIDataModule(BaseDataModule):
             mic_count_probs=self.mic_count_probs,
             single_channel_expansion=self.single_channel_expansion,
             seed=self.seed if self.seed is not None else 777,
+            index_subset_tag=self._get_index_subset_tag(),
         )
 
     def _get_database_managers(self) -> list[Any]:
@@ -185,7 +198,6 @@ class AMIDataModule(BaseDataModule):
             f"Precomputing continuous AMI meetings for '{self.id}' to memory-mappable numpy arrays..."
         )
 
-        single_speaker_chunks: list[str] = []
         chunk_samples = int(round(self.chunk_length_s * self.sampling_frequency))
         hop_samples = int(
             round((self.chunk_length_s - self.min_context_s) * self.sampling_frequency)
@@ -194,6 +206,8 @@ class AMIDataModule(BaseDataModule):
         parser_config: dict[str, Any] | None = (
             lp.get_config() if lp is not None and hasattr(lp, "get_config") else None
         )
+        any_train_sad_changed = False
+        train_sad_entries: list[tuple[str, Path]] = []
 
         for split in ["train", "val", "test"]:
             meetings = getattr(self, f"{split}_meetings")
@@ -236,6 +250,11 @@ class AMIDataModule(BaseDataModule):
                             )
                             needs_sad_recompute = True
 
+                    if split == "train" and (
+                        needs_audio_recompute or needs_sad_recompute
+                    ):
+                        any_train_sad_changed = True
+
                     if needs_audio_recompute:
                         try:
                             audio, sad_dict = self.database.get_meeting(
@@ -257,20 +276,32 @@ class AMIDataModule(BaseDataModule):
 
                         np.save(audio_path, audio.numpy())
                         np.save(sad_path, sad_tensor.numpy())
+                        num_mics = int(audio.shape[0])
+                        channel_indices = list(
+                            getattr(
+                                self.database,
+                                "last_channel_indices",
+                                list(range(num_mics)),
+                            )
+                        )
+                        if len(channel_indices) != num_mics:
+                            channel_indices = list(range(num_mics))
                         torch.save(
                             {
                                 "meeting_id": meeting_id,
                                 "array_id": array_id,
                                 "sampling_frequency": self.sampling_frequency,
                                 "label_parser_config": parser_config,
+                                "num_mics": num_mics,
+                                "channel_indices": channel_indices,
                             },
                             meta_path,
                         )
                     elif needs_sad_recompute:
                         try:
-                            total_samples = int(
-                                np.load(audio_path, mmap_mode="r").shape[1]
-                            )
+                            audio_shape = np.load(audio_path, mmap_mode="r").shape
+                            num_mics = int(audio_shape[0])
+                            total_samples = int(audio_shape[1])
                             sad_dict = self.database.label_parser.get_sad_samples(
                                 meeting_id, total_samples
                             )
@@ -297,32 +328,57 @@ class AMIDataModule(BaseDataModule):
                                 "array_id": array_id,
                                 "sampling_frequency": self.sampling_frequency,
                                 "label_parser_config": parser_config,
+                                "num_mics": int(cached_meta.get("num_mics", num_mics)),
+                                "channel_indices": list(
+                                    cached_meta.get(
+                                        "channel_indices", list(range(num_mics))
+                                    )
+                                ),
                             },
                             meta_path,
                         )
 
-                    # Build single-speaker index for augmentation
-                    if split == "train" and self.augmentation.get("enabled", False):
-                        sad_mmap = np.load(sad_path, mmap_mode="r")
-                        length = sad_mmap.shape[-1]
-                        start_idx = 0
-                        while start_idx + chunk_samples <= length:
-                            chunk_sad = sad_mmap[:, start_idx : start_idx + chunk_samples]
-                            is_single_speaker_chunk = chunk_sad.any(axis=-1).sum() == 1
-                            chunk_counts = chunk_sad.sum(axis=0)
-                            if (
-                                np.sum(chunk_counts == 1) >= chunk_samples // 2
-                                and is_single_speaker_chunk
-                            ):
-                                single_speaker_chunks.append(
-                                    f"{meeting_id}_{array_id}_{start_idx}"
-                                )
-                            start_idx += hop_samples
+                    if split == "train" and sad_path.exists():
+                        train_sad_entries.append((key, sad_path))
 
         if self.augmentation.get("enabled", False):
             index_path = self.precomputed_dir / get_single_speaker_index_filename(
-                self.sampling_frequency, chunk_samples, hop_samples
+                self.sampling_frequency,
+                chunk_samples,
+                hop_samples,
+                subset_tag=self._get_index_subset_tag(),
             )
-            np.save(index_path, np.array(single_speaker_chunks, dtype=str))
+            latest_train_sad_mtime = max(
+                (sad_path.stat().st_mtime for _, sad_path in train_sad_entries),
+                default=0.0,
+            )
+            needs_index_rebuild = (
+                not index_path.exists()
+                or any_train_sad_changed
+                or (
+                    bool(train_sad_entries)
+                    and latest_train_sad_mtime > index_path.stat().st_mtime
+                )
+            )
+            if needs_index_rebuild:
+                log.info(
+                    f"Building single-speaker augmentation index '{index_path.name}' "
+                    f"from {len(train_sad_entries)} training recordings..."
+                )
+                single_speaker_chunks: list[str] = []
+                for key, sad_path in tqdm(
+                    train_sad_entries,
+                    desc="Indexing AMI train single-speaker chunks",
+                ):
+                    sad_mmap = np.load(sad_path, mmap_mode="r")
+                    starts = extract_single_speaker_chunk_starts(
+                        sad_mmap, chunk_samples, hop_samples
+                    )
+                    single_speaker_chunks.extend(f"{key}_{s}" for s in starts)
+                save_single_speaker_index(index_path, single_speaker_chunks)
+            else:
+                log.info(
+                    f"Reusing cached single-speaker augmentation index '{index_path.name}'."
+                )
 
         self.data_is_prepared = True

@@ -344,12 +344,12 @@ class BaseLitModel(pl.LightningModule):
         valid_preds, valid_targets = self._flatten_and_mask(preds, targets, time_lengths)
         loss_targets = valid_targets
         if (
-            step_type != "train"
-            and valid_preds.ndim >= 2
+            valid_preds.ndim >= 2
             and valid_preds.shape[-1] > 1
             and loss_targets.numel() > 0
         ):
-            # Guard evaluation loss if a zero-shot test dataset has higher max_sources than the trained classifier head.
+            # Cap 4+ speaker counts (e.g., 5-speaker AMI meetings EN2001a/EN2001e during training
+            # or zero-shot evaluation sets with higher max_sources) to the classifier head's max index.
             loss_targets = loss_targets.clamp(min=0, max=valid_preds.shape[-1] - 1)
         loss_dict = {"loss": self.criterion.compute_loss(valid_preds, loss_targets)}
 
