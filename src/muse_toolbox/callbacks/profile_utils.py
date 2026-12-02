@@ -1,11 +1,41 @@
 """Shared context-resolution and logger-summary utilities for profiling callbacks."""
 
 import logging
+import math
 from typing import Any
 
+import torch
 from lightning.pytorch import LightningModule, Trainer
 
 log = logging.getLogger(__name__)
+
+
+def build_default_mic_pos(
+    num_channels: int,
+    batch_size: int = 1,
+    radius: float = 0.10,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Builds canonical 3D circular microphone coordinates for synthetic profiling batches.
+
+    Args:
+        num_channels (int): Number of microphone channels ``M``.
+        batch_size (int, optional): Batch size ``B``. Defaults to ``1``.
+        radius (float, optional): Circular array radius in meters. Defaults to ``0.10``.
+        device (torch.device | str, optional): Target torch device. Defaults to ``"cpu"``.
+
+    Returns:
+        torch.Tensor: Coordinate tensor of shape ``(batch_size, num_channels, 3)``
+            with ``dtype=torch.float32``.
+    """
+    m = max(1, int(num_channels))
+    angles = torch.linspace(
+        0.0, 2.0 * math.pi * (m - 1) / m, steps=m, device=device, dtype=torch.float32
+    )
+    coords = torch.zeros((m, 3), device=device, dtype=torch.float32)
+    coords[:, 0] = float(radius) * torch.cos(angles)
+    coords[:, 1] = float(radius) * torch.sin(angles)
+    return coords.unsqueeze(0).expand(int(batch_size), m, 3).contiguous()
 
 
 def is_callback_enabled(

@@ -1,4 +1,5 @@
 _target_: muse_toolbox.models.components.feature_extractors.CSIPD_Feature_Extractor
 _partial_: true
-mode: "all"
+mode: "all" # "ref", "all", or "furthest"
 ref_channel: 0
+num_pairs: 4 # Used when mode="furthest"

@@ -14,7 +14,11 @@ import muse_toolbox.data.databases as all_dbs
 log = logging.getLogger(__name__)
 
 
-from muse_toolbox.data.databases.brudex_dbs import BrudexRIRsDB, BrudexNoiseDB
+from muse_toolbox.data.databases.brudex_dbs import (
+    BrudexNoiseDB,
+    BrudexRIRsDB,
+    get_brudex_mic_pos,
+)
 
 @dataclass
 class BrudexConfig:
@@ -141,6 +145,9 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
         else:
             fixed_time_between_events = 0.0
 
+        mic_array = sample_parameter(
+            self.brudex_config.microphone_arrays
+        )  # Use self.brudex_config
         return {
             "num_sources": num_sources,
             "signal_length": sample_parameter(
@@ -149,9 +156,8 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
             "reverb_condition": sample_parameter(
                 self.brudex_config.reverb_conditions
             ),  # Use self.brudex_config
-            "microphone_array": sample_parameter(
-                self.brudex_config.microphone_arrays
-            ),  # Use self.brudex_config
+            "microphone_array": mic_array,
+            "mic_pos": get_brudex_mic_pos(mic_array),
             "noise_type": sample_parameter(noise_types),
             "snr": sample_parameter(self.config.snrs),  # Use self.config
             "sirs": sirs,

@@ -254,9 +254,12 @@ def test_osc_on_dataset(
     # 7. Heterogeneous Microphone Padding Stress Test
     log.info("Stress testing heterogeneous microphone count batching...")
     # Create two items with different microphone counts (e.g. 3 mics and 8 mics)
+    from muse_toolbox.callbacks.profile_utils import build_default_mic_pos
+
     T_test = 56000
     item_3ch = {
         "input": torch.randn(3, T_test, dtype=torch.float32),
+        "mic_pos": build_default_mic_pos(3, batch_size=1).squeeze(0),
         "meta": {
             "source_count": torch.randint(0, 4, (T_test // 128,), dtype=torch.long),
             "sad_samples": torch.zeros(4, T_test, dtype=torch.bool),
@@ -264,6 +267,7 @@ def test_osc_on_dataset(
     }
     item_8ch = {
         "input": torch.randn(8, T_test, dtype=torch.float32),
+        "mic_pos": build_default_mic_pos(8, batch_size=1).squeeze(0),
         "meta": {
             "source_count": torch.randint(0, 4, (T_test // 128,), dtype=torch.long),
             "sad_samples": torch.zeros(4, T_test, dtype=torch.bool),

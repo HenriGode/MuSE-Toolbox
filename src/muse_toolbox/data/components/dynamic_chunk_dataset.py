@@ -11,6 +11,11 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from muse_toolbox.data.databases.ami import get_ami_array_mic_pos
+from muse_toolbox.data.databases.brudex_dbs import (
+    MICROPHONE_CHANNEL_MAPPING,
+    get_brudex_mic_pos,
+)
 from muse_toolbox.data.simulation.scenario_generation import Segment
 from muse_toolbox.utils import STFTtransform
 
@@ -418,6 +423,9 @@ class DynamicChunkDataset(Dataset):
     ) -> Any:
         """Slices stored array microphone coordinates to match subsampled channel indices.
 
+        Prioritizes ``(3, total_mics)`` when ``total_mics == 3`` so 3-channel arrays
+        remain unambiguous under channel-last coordinate storage.
+
         Args:
             mic_pos (Any): Coordinates tensor, array, or nested list.
             mic_indices (list[int]): Selected microphone indices.
@@ -427,6 +435,10 @@ class DynamicChunkDataset(Dataset):
             Any: Coordinate structure sliced along its microphone axis.
         """
         if isinstance(mic_pos, (np.ndarray, torch.Tensor)):
+            if mic_pos.ndim == 2 and mic_pos.shape[0] == 3 and mic_pos.shape[1] == total_mics:
+                return mic_pos[:, mic_indices]
+            if mic_pos.ndim == 2 and mic_pos.shape[0] == total_mics and mic_pos.shape[1] == 3 and total_mics != 3:
+                return mic_pos[mic_indices, :]
             if mic_pos.ndim == 2 and mic_pos.shape[1] == total_mics:
                 return mic_pos[:, mic_indices]
             if mic_pos.ndim == 2 and mic_pos.shape[0] == total_mics:
@@ -441,6 +453,32 @@ class DynamicChunkDataset(Dataset):
             if len(mic_pos) == total_mics:
                 return [mic_pos[i] for i in mic_indices]
         return mic_pos
+
+    @staticmethod
+    def _to_channel_first_mic_pos(
+        mic_pos: Any, num_mics: int
+    ) -> torch.Tensor | None:
+        """Converts coordinate metadata into a ``torch.float32`` tensor of shape ``(M, 3)``.
+
+        Args:
+            mic_pos (Any): Coordinates stored as ``(3, M)`` or ``(M, 3)`` array, tensor,
+                or nested list.
+            num_mics (int): Number of microphone channels ``M`` in the output item.
+
+        Returns:
+            torch.Tensor | None: Tensor of shape ``(num_mics, 3)`` or ``None`` if
+                unavailable or malformed.
+        """
+        if mic_pos is None or num_mics < 1:
+            return None
+        t = torch.as_tensor(mic_pos, dtype=torch.float32)
+        if t.ndim != 2:
+            return None
+        if t.shape == (3, num_mics):
+            return t.transpose(0, 1).contiguous()
+        if t.shape == (num_mics, 3):
+            return t.contiguous()
+        return None
 
     def _init_mmaps(self) -> None:
         """Initializes memory-mapped audio and SAD arrays and single-speaker lookup tables."""
@@ -458,12 +496,38 @@ class DynamicChunkDataset(Dataset):
             if sad_path.exists() and meta_path.exists():
                 audio_mmap = np.load(audio_path, mmap_mode="r")
                 sad_mmap = np.load(sad_path, mmap_mode="r")
+                m_avail = int(audio_mmap.shape[0])
+                meta = torch.load(meta_path, weights_only=False)
+
+                scenario_params = dict(meta.get("scenario_params", {}))
+                if scenario_params.get("mic_pos") is None:
+                    if meta.get("mic_pos") is not None:
+                        scenario_params["mic_pos"] = meta["mic_pos"]
+                    elif "meeting_id" in meta and "array_id" in meta:
+                        scenario_params["mic_pos"] = get_ami_array_mic_pos(
+                            str(meta["meeting_id"]),
+                            str(meta["array_id"]),
+                            channel_indices=meta.get("channel_indices"),
+                            num_mics=m_avail,
+                        )
+                    elif (
+                        isinstance(scenario_params.get("microphone_array"), str)
+                        and scenario_params["microphone_array"]
+                        in MICROPHONE_CHANNEL_MAPPING
+                    ):
+                        brudex_coords = get_brudex_mic_pos(
+                            scenario_params["microphone_array"]
+                        )
+                        if brudex_coords.shape[1] == m_avail:
+                            scenario_params["mic_pos"] = brudex_coords
+                if scenario_params:
+                    meta["scenario_params"] = scenario_params
 
                 self.mmap_audio[key] = audio_mmap
                 self.mmap_sad[key] = sad_mmap
-                self.meta_data[key] = torch.load(meta_path, weights_only=False)
+                self.meta_data[key] = meta
                 self.meeting_lengths[key] = int(audio_mmap.shape[1])
-                self.recording_num_mics[key] = int(audio_mmap.shape[0])
+                self.recording_num_mics[key] = m_avail
                 self.valid_keys.append(key)
             else:
                 log.warning(f"Missing precomputed sad/meta data for {key}")
@@ -871,4 +935,10 @@ class DynamicChunkDataset(Dataset):
             }
         )
 
-        return {"input": audio_tensor, "meta": base_meta}
+        mic_pos_tensor = self._to_channel_first_mic_pos(
+            scenario_params.get("mic_pos"), num_mics
+        )
+        item_dict: dict[str, Any] = {"input": audio_tensor, "meta": base_meta}
+        if mic_pos_tensor is not None:
+            item_dict["mic_pos"] = mic_pos_tensor
+        return item_dict

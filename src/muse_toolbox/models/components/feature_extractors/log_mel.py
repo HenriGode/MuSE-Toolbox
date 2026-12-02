@@ -104,7 +104,12 @@ class LogMel_Feature_Extractor(BaseFeatureExtractor):
             return 1
         return super().output_channels(num_mics)
 
-    def forward_stft(self, batch: torch.Tensor, valid_mics: torch.Tensor | None = None) -> torch.Tensor:
+    def forward_stft(
+        self,
+        batch: torch.Tensor,
+        valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # batch: (B, M, F, T)
         # Compute power spectrogram
         power_spec = batch.abs().pow(2)
@@ -136,7 +141,10 @@ class LogMel_Feature_Extractor(BaseFeatureExtractor):
             raise ValueError(f"Invalid mode '{self.mode}'.")
 
     def get_valid_feature_mask(
-        self, valid_mics_count: torch.Tensor | None, max_M: int
+        self,
+        valid_mics_count: torch.Tensor | None,
+        max_M: int,
+        mic_pos: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Returns a boolean validity mask aligned with the output channel dimension.
 

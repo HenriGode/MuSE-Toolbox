@@ -1,5 +1,6 @@
 import functools
 import logging
+from typing import Any
 
 import torch
 from hydra import compose, initialize_config_dir
@@ -309,3 +310,109 @@ def test_unsquared_gmsc_and_extractor_coherence_normalization() -> None:
     assert out.shape == (2, 1, transform.num_freq_bins, 12)
     assert torch.isfinite(out).all()
     assert (out >= 0.0).all() and (out <= 1.0).all()
+
+
+def test_furthest_pair_selection_topologies_ties_and_masking() -> None:
+    """Verifies distance-ranked furthest pair selection across topologies, ties, and masks."""
+    from muse_toolbox.data.databases.ami import get_ami_array_mic_pos
+    from muse_toolbox.data.databases.brudex_dbs import get_brudex_mic_pos
+    from muse_toolbox.models.components.feature_extractors.ipd import (
+        IPD_Feature_Extractor,
+    )
+    from muse_toolbox.models.components.feature_extractors.pairwise_utils import (
+        select_furthest_pairs,
+    )
+
+    def _to_pairs(pos_3xm: Any, num_pairs: int = 4, valid_mics: int | None = None) -> list[tuple[int, int]]:
+        m = int(pos_3xm.shape[1])
+        pos_m3 = torch.as_tensor(pos_3xm, dtype=torch.float32).transpose(0, 1).unsqueeze(0)
+        vm = torch.tensor([valid_mics], dtype=torch.long) if valid_mics is not None else None
+        r, c, _ = select_furthest_pairs(m, num_pairs, pos_m3, vm, batch_size=1, device=torch.device("cpu"))
+        return [(int(r[0, k].item()), int(c[0, k].item())) for k in range(r.shape[1])]
+
+    # 1. Exact pair orderings across AMI and BRUDEX geometries
+    assert _to_pairs(get_ami_array_mic_pos("EN2001a", "Array1"), num_pairs=4) == [
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ]
+    assert _to_pairs(get_ami_array_mic_pos("EN2001a", "Array1"), num_pairs=2) == [
+        (0, 4),
+        (1, 5),
+    ]
+    assert _to_pairs(get_ami_array_mic_pos("IS1008a", "Array2"), num_pairs=4) == [
+        (0, 2),
+        (1, 3),
+        (0, 1),
+        (0, 3),
+    ]
+    assert _to_pairs(get_ami_array_mic_pos("TS3003a", "Array2"), num_pairs=4) == [
+        (0, 9),
+        (0, 8),
+        (1, 9),
+        (0, 7),
+    ]
+    # TS3009d Array2 omits slot 8 -> index 8 is physical slot 9 (20 cm gap from index 7)
+    assert _to_pairs(
+        get_ami_array_mic_pos("TS3009d", "Array2", num_mics=9), num_pairs=4
+    ) == [(0, 8), (1, 8), (0, 7), (2, 8)]
+    assert _to_pairs(get_brudex_mic_pos("BTE_IE"), num_pairs=4) == [
+        (0, 3),
+        (1, 2),
+        (0, 2),
+        (1, 3),
+    ]
+
+    # 2. Floating-point perturbation below 1e-6 m threshold preserves canonical tie-break order
+    circ8_pos = torch.as_tensor(
+        get_ami_array_mic_pos("EN2001a", "Array1"), dtype=torch.float64
+    ).transpose(0, 1)
+    torch.manual_seed(0)
+    perturbed = (circ8_pos + 1e-12 * torch.randn_like(circ8_pos)).to(torch.float32)
+    r_p, c_p, _ = select_furthest_pairs(
+        8, 4, perturbed.unsqueeze(0), None, batch_size=1, device=torch.device("cpu")
+    )
+    assert [(int(r_p[0, k]), int(c_p[0, k])) for k in range(4)] == [
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ]
+
+    # 3. IPD, CSIPD, and PSC in mode="furthest" match slicing mode="all" exactly
+    transform = _make_stft_transform()
+    torch.manual_seed(99)
+    stft_8 = torch.randn(2, 8, transform.num_freq_bins, 14, dtype=torch.complex64)
+    pos_8 = circ8_pos.to(torch.float32).unsqueeze(0).expand(2, 8, 3).contiguous()
+    triu_r, triu_c = torch.triu_indices(8, 8, offset=1)
+    triu_lookup = {(int(triu_r[k]), int(triu_c[k])): k for k in range(triu_r.numel())}
+    target_all_indices = [triu_lookup[p] for p in [(0, 4), (1, 5), (2, 6), (3, 7)]]
+
+    for cls in (IPD_Feature_Extractor, CSIPD_Feature_Extractor, PSC_Feature_Extractor):
+        ext_all = cls(transform=transform, mode="all")
+        ext_fur = cls(transform=transform, mode="furthest", num_pairs=4)
+        assert ext_fur.output_channels(8) == 4
+        assert ext_fur.output_channels(None) == 4
+        assert ext_fur.output_channels(3) == 3
+        assert ext_fur.get_config()["num_pairs"] == 4
+        assert "_furthest_n4" in ext_fur.signature
+
+        out_all = ext_all.forward_stft(stft_8)
+        out_fur = ext_fur.forward_stft(stft_8, mic_pos=pos_8)
+        assert out_fur.shape == (2, 4, ext_all.feature_dim, 14)
+        assert torch.allclose(out_fur, out_all[:, target_all_indices], atol=1e-6)
+
+    # 4. Heterogeneous batch with P_avail < num_pairs (valid_mics=[3, 8]) must zero invalid slots
+    #    including CSIPD (where cos(0)=1 must be masked back to 0.0)
+    torch.manual_seed(7)
+    pos_rand = torch.rand(2, 8, 3, dtype=torch.float32) * 0.20
+    valid_mics = torch.tensor([3, 8], dtype=torch.long)
+    for cls in (IPD_Feature_Extractor, CSIPD_Feature_Extractor, PSC_Feature_Extractor):
+        ext_fur = cls(transform=transform, mode="furthest", num_pairs=4)
+        mask = ext_fur.get_valid_feature_mask(valid_mics, max_M=8, mic_pos=pos_rand)
+        assert mask is not None
+        assert mask.tolist() == [[True, True, True, False], [True, True, True, True]]
+        out_het = ext_fur.forward_stft(stft_8, valid_mics=valid_mics, mic_pos=pos_rand)
+        assert torch.all(out_het[0, 3] == 0.0)
+        assert torch.isfinite(out_het).all()

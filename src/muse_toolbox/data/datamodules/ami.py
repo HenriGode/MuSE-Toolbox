@@ -12,6 +12,7 @@ from muse_toolbox.data.components.dynamic_chunk_dataset import (
     get_single_speaker_index_filename,
     save_single_speaker_index,
 )
+from muse_toolbox.data.databases.ami import get_ami_array_mic_pos
 from muse_toolbox.data.datamodules.base_datamodule import BaseDataModule
 
 log = logging.getLogger(__name__)
@@ -294,6 +295,12 @@ class AMIDataModule(BaseDataModule):
                                 "label_parser_config": parser_config,
                                 "num_mics": num_mics,
                                 "channel_indices": channel_indices,
+                                "mic_pos": get_ami_array_mic_pos(
+                                    meeting_id,
+                                    array_id,
+                                    channel_indices=channel_indices,
+                                    num_mics=num_mics,
+                                ),
                             },
                             meta_path,
                         )
@@ -322,17 +329,25 @@ class AMIDataModule(BaseDataModule):
                             )
 
                         np.save(sad_path, sad_tensor.numpy())
+                        resolved_num_mics = int(cached_meta.get("num_mics", num_mics))
+                        resolved_ch_idx = list(
+                            cached_meta.get(
+                                "channel_indices", list(range(resolved_num_mics))
+                            )
+                        )
                         torch.save(
                             {
                                 "meeting_id": meeting_id,
                                 "array_id": array_id,
                                 "sampling_frequency": self.sampling_frequency,
                                 "label_parser_config": parser_config,
-                                "num_mics": int(cached_meta.get("num_mics", num_mics)),
-                                "channel_indices": list(
-                                    cached_meta.get(
-                                        "channel_indices", list(range(num_mics))
-                                    )
+                                "num_mics": resolved_num_mics,
+                                "channel_indices": resolved_ch_idx,
+                                "mic_pos": get_ami_array_mic_pos(
+                                    meeting_id,
+                                    array_id,
+                                    channel_indices=resolved_ch_idx,
+                                    num_mics=resolved_num_mics,
                                 ),
                             },
                             meta_path,

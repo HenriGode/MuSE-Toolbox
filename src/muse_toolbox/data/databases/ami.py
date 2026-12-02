@@ -1,12 +1,85 @@
 import logging
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from muse_toolbox.data.databases.ami_label_parsers import BaseAMILabelParser
 from muse_toolbox.utils.audio_utils import load_audio
 
 log = logging.getLogger(__name__)
+
+AMI_CIRCULAR_RADIUS_M: float = 0.10
+AMI_TNO_LINEAR_SPACING_M: float = 0.10
+
+
+def get_ami_array_mic_pos(
+    meeting_id: str,
+    array_id: str,
+    channel_indices: list[int] | None = None,
+    num_mics: int | None = None,
+) -> np.ndarray:
+    """Returns canonical 3D microphone coordinates ``(3, M)`` for an AMI array.
+
+    Supports all AMI distant microphone topologies:
+    - 8-channel uniform circular arrays (``r = 0.10`` m, ``z = 0.0``): ``Array1``
+      across all rooms and Edinburgh (``EN*`` / ``ES*``) ``Array2``.
+    - 4-channel uniform circular ceiling arrays (``r = 0.10`` m, ``z = 0.0``):
+      Idiap (``IS*`` / ``IB*`` / ``IN*``) ``Array2``.
+    - 10-channel uniform linear arrays (``delta = 0.10`` m centered along x-axis):
+      TNO (``TS*``) ``Array2``, including ``TS3009d`` where physical channel ``09``
+      (0-based index ``8``) is absent in the official release.
+
+    Args:
+        meeting_id (str): AMI meeting identifier (e.g., ``"EN2001a"``, ``"TS3009d"``).
+        array_id (str): Array identifier (``"Array1"`` or ``"Array2"``).
+        channel_indices (list[int] | None, optional): Loaded 0-based physical
+            channel slot indices. Defaults to ``None`` (all slots, or TS3009d
+            9-channel mapping when ``num_mics == 9``).
+        num_mics (int | None, optional): Number of channels loaded for fallback
+            resolution when ``channel_indices`` is omitted. Defaults to ``None``.
+
+    Returns:
+        np.ndarray: Microphone coordinates of shape ``(3, M)`` in meters
+            (``np.float32``).
+    """
+    max_slot = max(channel_indices) + 1 if channel_indices else 0
+    if array_id == "Array1" or (
+        array_id == "Array2" and meeting_id.startswith(("EN", "ES"))
+    ):
+        total_slots = max(8, max_slot)
+        angles = np.linspace(0.0, 2.0 * np.pi, num=total_slots, endpoint=False)
+        full_coords = np.zeros((3, total_slots), dtype=np.float32)
+        full_coords[0, :] = AMI_CIRCULAR_RADIUS_M * np.cos(angles)
+        full_coords[1, :] = AMI_CIRCULAR_RADIUS_M * np.sin(angles)
+    elif array_id == "Array2" and meeting_id.startswith(("IS", "IB", "IN")):
+        total_slots = max(4, max_slot)
+        angles = np.linspace(0.0, 2.0 * np.pi, num=total_slots, endpoint=False)
+        full_coords = np.zeros((3, total_slots), dtype=np.float32)
+        full_coords[0, :] = AMI_CIRCULAR_RADIUS_M * np.cos(angles)
+        full_coords[1, :] = AMI_CIRCULAR_RADIUS_M * np.sin(angles)
+    elif array_id == "Array2" and meeting_id.startswith("TS"):
+        total_slots = max(10, max_slot)
+        full_coords = np.zeros((3, total_slots), dtype=np.float32)
+        slots = np.arange(total_slots, dtype=np.float32)
+        full_coords[0, :] = (slots - 0.5 * (total_slots - 1)) * AMI_TNO_LINEAR_SPACING_M
+    else:
+        total_slots = max(int(num_mics or 8), max_slot, 1)
+        angles = np.linspace(0.0, 2.0 * np.pi, num=total_slots, endpoint=False)
+        full_coords = np.zeros((3, total_slots), dtype=np.float32)
+        full_coords[0, :] = AMI_CIRCULAR_RADIUS_M * np.cos(angles)
+        full_coords[1, :] = AMI_CIRCULAR_RADIUS_M * np.sin(angles)
+
+    if channel_indices is None:
+        if meeting_id == "TS3009d" and array_id == "Array2" and num_mics == 9:
+            resolved_indices = [0, 1, 2, 3, 4, 5, 6, 7, 9]
+        else:
+            count = int(num_mics) if num_mics is not None else total_slots
+            resolved_indices = list(range(count))
+    else:
+        resolved_indices = [int(idx) for idx in channel_indices]
+
+    return full_coords[:, resolved_indices].astype(np.float32, copy=True)
 
 
 class AMIDatabase:

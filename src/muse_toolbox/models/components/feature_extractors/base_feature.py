@@ -161,6 +161,7 @@ class BaseFeatureExtractor(nn.Module, ABC):
         batch: torch.Tensor | dict[str, torch.Tensor],
         input_type: str = "raw_audio",
         valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Dispatch method to process input based on its type.
@@ -176,15 +177,19 @@ class BaseFeatureExtractor(nn.Module, ABC):
 
             if is_unbatched:
                 batch = batch.unsqueeze(0)
+                if isinstance(mic_pos, torch.Tensor) and mic_pos.dim() == 2:
+                    mic_pos = mic_pos.unsqueeze(0)
 
         if input_type == "raw_audio" and isinstance(batch, torch.Tensor):
-            out = self.forward_raw_audio(batch, valid_mics=valid_mics)
+            out = self.forward_raw_audio(
+                batch, valid_mics=valid_mics, mic_pos=mic_pos
+            )
         elif (
             input_type == "stft" and self.uses_stft and isinstance(batch, torch.Tensor)
         ):
             # STFT natively has shape (..., F, M, T). Transpose to (..., M, F, T).
             batch = batch.transpose(-2, -3)
-            out = self.forward_stft(batch, valid_mics=valid_mics)
+            out = self.forward_stft(batch, valid_mics=valid_mics, mic_pos=mic_pos)
         elif input_type == "features" and isinstance(batch, torch.Tensor):
             out = self.forward_precomputed_features(batch, valid_mics=valid_mics)
         elif input_type == "features" and isinstance(batch, dict):
@@ -194,13 +199,18 @@ class BaseFeatureExtractor(nn.Module, ABC):
                 f"Invalid input_type '{input_type}' for feature extractor"
                 f" '{self.__class__.__name__}'."
             )
-            
+
         if is_unbatched and isinstance(out, torch.Tensor):
             out = out.squeeze(0)
-            
+
         return out
 
-    def forward_raw_audio(self, batch: torch.Tensor, valid_mics: torch.Tensor | None = None) -> torch.Tensor:
+    def forward_raw_audio(
+        self,
+        batch: torch.Tensor,
+        valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Compute features from raw audio tensor (B, M, N)."""
         if isinstance(batch, dict):
             raise NotImplementedError(
@@ -210,14 +220,20 @@ class BaseFeatureExtractor(nn.Module, ABC):
             stft_audio = self.transform.encode(batch)
             # STFT natively has shape (..., F, M, T). Transpose to (..., M, F, T).
             stft_audio = stft_audio.transpose(-2, -3)
-            return self.forward_stft(stft_audio, valid_mics=valid_mics)
+            return self.forward_stft(
+                stft_audio, valid_mics=valid_mics, mic_pos=mic_pos
+            )
         else:
             raise NotImplementedError(
                 "forward_raw_audio method is not implemented for feature extractors that do not use STFT."
             )
-        pass
 
-    def forward_stft(self, batch: torch.Tensor, valid_mics: torch.Tensor | None = None) -> torch.Tensor:
+    def forward_stft(
+        self,
+        batch: torch.Tensor,
+        valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Compute features from STFT tensor (B, M, F, T)."""
         if self.uses_stft:
             raise NotImplementedError(
@@ -245,7 +261,12 @@ class BaseFeatureExtractor(nn.Module, ABC):
             "forward_precomputed_features_dict method must be implemented for feature extractors that accept dictionary input for precomputed features."
         )
 
-    def get_valid_feature_mask(self, valid_mics_count: torch.Tensor | None, max_M: int) -> torch.Tensor | None:
+    def get_valid_feature_mask(
+        self,
+        valid_mics_count: torch.Tensor | None,
+        max_M: int,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         """
         Returns a boolean mask of shape (B, C_out) indicating which output features are valid.
         

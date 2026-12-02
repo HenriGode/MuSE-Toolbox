@@ -116,7 +116,10 @@ class PureSTFTFeatureExtractor(BaseFeatureExtractor):
         return super().output_channels(num_mics)
 
     def forward_stft(
-        self, batch: torch.Tensor, valid_mics: torch.Tensor | None = None
+        self,
+        batch: torch.Tensor,
+        valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Extracts pure STFT features from a complex STFT tensor.
 
@@ -165,7 +168,10 @@ class PureSTFTFeatureExtractor(BaseFeatureExtractor):
         return torch.cat([mag, cos_phi, sin_phi], dim=2).to(dtype=get_real_dtype(batch))
 
     def get_valid_feature_mask(
-        self, valid_mics_count: torch.Tensor | None, max_M: int
+        self,
+        valid_mics_count: torch.Tensor | None,
+        max_M: int,
+        mic_pos: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Returns a boolean validity mask aligned with the output channel dimension.
 

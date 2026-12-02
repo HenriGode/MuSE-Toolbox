@@ -7,6 +7,7 @@ import torch
 from lightning.pytorch import Callback, LightningModule, Trainer
 
 from muse_toolbox.callbacks.profile_utils import (
+    build_default_mic_pos,
     is_callback_enabled,
     log_summary_dict,
     resolve_profile_context,
@@ -186,6 +187,9 @@ class CausalityCheckCallback(Callback):
                         "time_lengths": torch.tensor(
                             [num_samples], dtype=torch.long, device=device
                         ),
+                        "mic_pos": build_default_mic_pos(
+                            num_channels, batch_size=1, device=device
+                        ),
                         "meta": {},
                     }
                     out = pl_module(batch)
@@ -300,6 +304,9 @@ class CausalityCheckCallback(Callback):
                                 torch.randn_like(x_pert[:, :, l_cut:]) * 0.2
                             )
 
+                            default_pos = build_default_mic_pos(
+                                num_channels, batch_size=1, device=device
+                            )
                             y_base, _, _ = self._extract_output_tensor(
                                 pl_module(
                                     {
@@ -314,6 +321,7 @@ class CausalityCheckCallback(Callback):
                                             dtype=torch.long,
                                             device=device,
                                         ),
+                                        "mic_pos": default_pos,
                                         "meta": {},
                                     }
                                 ),
@@ -335,6 +343,7 @@ class CausalityCheckCallback(Callback):
                                             dtype=torch.long,
                                             device=device,
                                         ),
+                                        "mic_pos": default_pos,
                                         "meta": {},
                                     }
                                 ),

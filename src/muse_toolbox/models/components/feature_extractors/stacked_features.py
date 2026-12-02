@@ -105,11 +105,19 @@ class StackedFeatureExtractor(BaseFeatureExtractor):
             "extractors": [e.get_config() for e in self._extractors],
         }
 
-    def get_valid_feature_mask(self, valid_mics_count: torch.Tensor | None, max_M: int) -> torch.Tensor | None:
-        if not self.extractors: return None
+    def get_valid_feature_mask(
+        self,
+        valid_mics_count: torch.Tensor | None,
+        max_M: int,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        if not self.extractors:
+            return None
         # Stacked features require all extractors to have the exact same Mproc dimension. <- That is False and we have to correct this !!!
         # Thus, the output channel mask should be identical for all of them.
-        return self.extractors[0].get_valid_feature_mask(valid_mics_count, max_M)
+        return self.extractors[0].get_valid_feature_mask(
+            valid_mics_count, max_M, mic_pos=mic_pos
+        )
 
     @property
     def precompute_type(self) -> str | None:
@@ -133,11 +141,15 @@ class StackedFeatureExtractor(BaseFeatureExtractor):
         self,
         batch: torch.Tensor | dict[str, torch.Tensor],
         input_type: str = "raw_audio",
+        valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if input_type == "raw_audio" and isinstance(batch, torch.Tensor):
-            return self.forward_raw_audio(batch)
+            return self.forward_raw_audio(
+                batch, valid_mics=valid_mics, mic_pos=mic_pos
+            )
         elif input_type == "stft" and isinstance(batch, torch.Tensor):
-            return self.forward_stft(batch)
+            return self.forward_stft(batch, valid_mics=valid_mics, mic_pos=mic_pos)
         elif input_type == "features" and isinstance(batch, dict):
             return self.forward_precomputed_features_dict(batch)
         elif input_type == "features" and isinstance(batch, torch.Tensor):
@@ -147,10 +159,19 @@ class StackedFeatureExtractor(BaseFeatureExtractor):
         else:
             raise ValueError(f"Invalid input_type: {input_type}")
 
-    def forward_raw_audio(self, batch: torch.Tensor, valid_mics: torch.Tensor | None = None) -> torch.Tensor:
+    def forward_raw_audio(
+        self,
+        batch: torch.Tensor,
+        valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         outputs = []
         for extractor in self._extractors:
-            outputs.append(extractor.forward_raw_audio(batch))
+            outputs.append(
+                extractor.forward_raw_audio(
+                    batch, valid_mics=valid_mics, mic_pos=mic_pos
+                )
+            )
         
         # Check Mproc match
         m_procs = [out.shape[-3] for out in outputs]
@@ -159,11 +180,20 @@ class StackedFeatureExtractor(BaseFeatureExtractor):
 
         return torch.cat(outputs, dim=-2)
 
-    def forward_stft(self, batch: torch.Tensor, valid_mics: torch.Tensor | None = None) -> torch.Tensor:
+    def forward_stft(
+        self,
+        batch: torch.Tensor,
+        valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         outputs = []
         for extractor in self._extractors:
             if extractor.uses_stft:
-                outputs.append(extractor.forward_stft(batch))
+                outputs.append(
+                    extractor.forward_stft(
+                        batch, valid_mics=valid_mics, mic_pos=mic_pos
+                    )
+                )
             else:
                 # Fallback: If we have STFT but extractor needs raw, we can't easily invert.
                 # We assume that if input is STFT, all extractors must support it.

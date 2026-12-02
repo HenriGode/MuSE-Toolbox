@@ -220,20 +220,98 @@ class OSCmodule(BaseLitModel):
                 f"{self.source_count_estimator.__class__.__name__}"
             )
 
+    @staticmethod
+    def _resolve_batch_mic_pos(
+        batch: dict[str, Any],
+        batch_size: int,
+        num_channels: int,
+        valid_mics: torch.Tensor | None,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Resolves batched microphone coordinates ``(B, M, 3)`` from batch or metadata.
+
+        Args:
+            batch (dict[str, Any]): Input batch dictionary.
+            batch_size (int): Batch size ``B``.
+            num_channels (int): Padded channel count ``M`` in ``batch["input"]``.
+            valid_mics (torch.Tensor | None): Optional valid microphone counts ``(B,)``.
+            device (torch.device): Target execution device.
+
+        Returns:
+            torch.Tensor | None: Batched coordinates of shape ``(B, M, 3)`` in
+                ``torch.float32``, or ``None`` if unavailable.
+        """
+        mic_pos = batch.get("mic_pos")
+        if mic_pos is not None:
+            pos = torch.as_tensor(mic_pos, dtype=torch.float32, device=device)
+            if pos.ndim == 2:
+                if pos.shape == (3, num_channels) and num_channels != 3:
+                    pos = pos.transpose(0, 1)
+                pos = pos.unsqueeze(0).expand(batch_size, num_channels, 3)
+            elif (
+                pos.ndim == 3
+                and pos.shape[1] == 3
+                and pos.shape[2] == num_channels
+                and num_channels != 3
+            ):
+                pos = pos.transpose(1, 2)
+            return pos.contiguous()
+
+        meta = batch.get("meta")
+        if not isinstance(meta, dict):
+            return None
+        scenario_params = meta.get("scenario_params")
+        if not isinstance(scenario_params, list) or len(scenario_params) != batch_size:
+            return None
+        if not all(
+            isinstance(sp, dict) and sp.get("mic_pos") is not None
+            for sp in scenario_params
+        ):
+            return None
+
+        padded = torch.zeros((batch_size, num_channels, 3), dtype=torch.float32, device=device)
+        for i, sp in enumerate(scenario_params):
+            m_i = int(valid_mics[i].item()) if valid_mics is not None else num_channels
+            pos_i = torch.as_tensor(sp["mic_pos"], dtype=torch.float32, device=device)
+            if pos_i.shape == (3, m_i):
+                pos_i = pos_i.transpose(0, 1)
+            elif pos_i.shape != (m_i, 3):
+                return None
+            padded[i, :m_i, :] = pos_i
+        return padded
+
     def forward(self, batch: dict) -> dict:
         """Executes the forward pass of the OSC pipeline on raw audio dictionary batches."""
         x = batch["input"]
         valid_mics = batch.get("mic_lengths", None)
+        batch_size, num_channels, _ = x.shape
+        mic_pos = self._resolve_batch_mic_pos(
+            batch,
+            batch_size=batch_size,
+            num_channels=num_channels,
+            valid_mics=valid_mics,
+            device=x.device,
+        )
 
-        # 0. Data Augmentation (shared across primary & conditioning streams)
+        # 0. Data Augmentation (shared across audio channels, coordinates, and streams)
         if self.permute_channels and self.training:
             x = x.clone()
-            B, M, _ = x.shape
-            for i in range(B):
-                m_len = int(valid_mics[i].item()) if valid_mics is not None else M
+            if mic_pos is not None:
+                mic_pos = mic_pos.clone()
+            for i in range(batch_size):
+                m_len = (
+                    int(valid_mics[i].item())
+                    if valid_mics is not None
+                    else num_channels
+                )
                 if m_len > 1:
                     perm = torch.randperm(m_len, device=x.device)
                     x[i, :m_len, :] = x[i, perm, :]
+                    if mic_pos is not None:
+                        mic_pos[i, :m_len, :] = mic_pos[i, perm, :]
+
+        if mic_pos is not None:
+            batch["mic_pos"] = mic_pos
 
         # 1. Feature Extraction (compute shared STFT once when both extractors use STFT)
         cond_features: torch.Tensor | None = None
@@ -244,23 +322,27 @@ class OSCmodule(BaseLitModel):
         ):
             stft = self.transform.encode(x)
             features = self.feature_extractor(
-                stft, input_type="stft", valid_mics=valid_mics
+                stft, input_type="stft", valid_mics=valid_mics, mic_pos=mic_pos
             )
             cond_features = self.cond_feature_extractor(
-                stft, input_type="stft", valid_mics=valid_mics
+                stft, input_type="stft", valid_mics=valid_mics, mic_pos=mic_pos
             )
         else:
-            features = self.feature_extractor(x, valid_mics=valid_mics)
+            features = self.feature_extractor(
+                x, valid_mics=valid_mics, mic_pos=mic_pos
+            )
             if self.cond_feature_extractor is not None:
-                cond_features = self.cond_feature_extractor(x, valid_mics=valid_mics)
+                cond_features = self.cond_feature_extractor(
+                    x, valid_mics=valid_mics, mic_pos=mic_pos
+                )
 
         batch["feature_mask"] = self.feature_extractor.get_valid_feature_mask(
-            valid_mics, max_M=x.shape[1]
+            valid_mics, max_M=num_channels, mic_pos=mic_pos
         )
         if self.cond_feature_extractor is not None:
             batch["cond_feature_mask"] = (
                 self.cond_feature_extractor.get_valid_feature_mask(
-                    valid_mics, max_M=x.shape[1]
+                    valid_mics, max_M=num_channels, mic_pos=mic_pos
                 )
             )
 
@@ -275,6 +357,8 @@ class OSCmodule(BaseLitModel):
         est_kwargs: dict[str, Any] = {}
         if "valid_frames" in est_sig.parameters:
             est_kwargs["valid_frames"] = valid_frames
+        if "mic_pos" in est_sig.parameters:
+            est_kwargs["mic_pos"] = mic_pos
 
         if cond_features is not None:
             estimates = self.source_count_estimator(

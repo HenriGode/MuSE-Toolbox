@@ -106,7 +106,12 @@ class WGMSC_Feature_Extractor(BaseFeatureExtractor):
         """Returns ``1`` since wGMSC condenses all microphones into a single stream."""
         return 1
 
-    def get_valid_feature_mask(self, valid_mics_count: torch.Tensor | None, max_M: int) -> torch.Tensor | None:
+    def get_valid_feature_mask(
+        self,
+        valid_mics_count: torch.Tensor | None,
+        max_M: int,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         if valid_mics_count is None: return None
         return torch.ones((valid_mics_count.shape[0], 1), dtype=torch.bool, device=valid_mics_count.device)
 
@@ -133,7 +138,12 @@ class WGMSC_Feature_Extractor(BaseFeatureExtractor):
             "wideband_features": self.wideband_features,
         }
 
-    def forward_stft(self, batch: torch.Tensor, valid_mics: torch.Tensor | None = None) -> torch.Tensor:
+    def forward_stft(
+        self,
+        batch: torch.Tensor,
+        valid_mics: torch.Tensor | None = None,
+        mic_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         Performs the forward pass to compute WGMSC from a multi-channel mixture.
 

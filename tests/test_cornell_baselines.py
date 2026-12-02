@@ -215,3 +215,215 @@ def test_three_cornell_baselines_and_causality() -> None:
                     y_pert = model_f(b_pert)["estimates"]
                 # Frames 0..99 use samples strictly < 16000 under causal left-padded STFT
                 assert torch.allclose(y_clean[:, :100, :], y_pert[:, :100, :], atol=1e-5)
+
+
+def test_furthest_pairs_baselines_synchronized_permutation_and_callbacks(
+    tmp_path: Path,
+) -> None:
+    """Verifies Hydra furthest-pair baselines, param reduction, sync permute, and callbacks."""
+    import math
+    import numpy as np
+    from muse_toolbox.callbacks import (
+        CausalityCheckCallback,
+        ComplexityProfilerCallback,
+    )
+    from muse_toolbox.callbacks.profile_utils import build_default_mic_pos
+    from muse_toolbox.data.components.collate import raw_audio_collate_fn
+    from muse_toolbox.data.components.dynamic_chunk_dataset import DynamicChunkDataset
+    from muse_toolbox.models.source_counting.osc import OSCmodule
+
+    config_dir = str(PROJECT_ROOT / "configs")
+    circ_pos = build_default_mic_pos(8, batch_size=2)
+    batch = _make_batch(batch_size=2, num_mics=8, num_samples=48000)
+    batch["mic_pos"] = circ_pos
+
+    # 1. Hydra instantiation (num_mics=8 and num_mics=null) + ~7x spatial dim reduction
+    for fusion_mode in ("early", "film"):
+        for num_mics_override in ("8", "null"):
+            GlobalHydra.instance().clear()
+            with initialize_config_dir(config_dir=config_dir, version_base=None):
+                cfg_all = compose(
+                    config_name="default",
+                    overrides=[
+                        "model=osc_fusion",
+                        f"model.source_count_estimator.fusion_mode={fusion_mode}",
+                        "model.cond_feature_extractor.mode=all",
+                        "model.num_mics=8",
+                    ],
+                )
+                cfg_fur = compose(
+                    config_name="default",
+                    overrides=[
+                        "model=osc_fusion",
+                        f"model.source_count_estimator.fusion_mode={fusion_mode}",
+                        "model.cond_feature_extractor.mode=furthest",
+                        "model.cond_feature_extractor.num_pairs=4",
+                        f"model.num_mics={num_mics_override}",
+                    ],
+                )
+            model_all = instantiate(cfg_all.model)
+            model_fur = instantiate(cfg_fur.model)
+            assert model_fur.source_count_estimator.cond_num_channels == 4
+            assert model_fur.num_params < model_all.num_params
+            assert model_all.num_params / model_fur.num_params > 4.0
+
+            model_fur.train()
+            model_fur.zero_grad()
+            loss = model_fur.training_step(batch, idx=0)
+            assert torch.isfinite(loss)
+            loss.backward()
+
+    # 2. CausalityCheckCallback + ComplexityProfilerCallback on CPU and CUDA
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(config_dir=config_dir, version_base=None):
+        cfg_cb = compose(
+            config_name="default",
+            overrides=[
+                "model=osc_fusion",
+                "model.source_count_estimator.fusion_mode=film",
+                "model.cond_feature_extractor.mode=furthest",
+                "model.cond_feature_extractor.num_pairs=4",
+                "model.source_count_estimator.causal=true",
+                "model.source_count_estimator.embed_dim=64",
+                "model.source_count_estimator.n_layers=2",
+                "model.source_count_estimator.ff_inner=128",
+                "model.num_mics=null",
+                "model.check_causality=true",
+                "model.compute_complexity_metrics=true",
+            ],
+        )
+    model_cb = instantiate(cfg_cb.model)
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        model_cb = model_cb.to(torch.device(dev))
+        cb_caus = CausalityCheckCallback(eval_window_s=2.0)
+        cb_caus.on_test_start(None, model_cb)  # type: ignore[arg-type]
+        assert model_cb.causality_metrics["is_strictly_causal"] is True
+        cb_comp = ComplexityProfilerCallback(
+            warmup_steps=1, active_steps=1, cpu_warmup_steps=1, cpu_active_steps=1
+        )
+        cb_comp.on_test_start(None, model_cb)  # type: ignore[arg-type]
+        assert model_cb.complexity_metrics["gmacs_per_sec"] > 0
+        assert model_cb.complexity_metrics["dnn_gflops_per_sec"] > 0
+
+    # 3. Synchronized channel & coordinate permutation in OSCmodule.forward()
+    tr = STFTtransform(
+        frame_length=0.025,
+        frame_shift=0.010,
+        sampling_frequency=16000,
+        window_type="hann",
+        remove_DC=True,
+        remove_Nyquist=True,
+    )
+    fe_csipd = CSIPD_Feature_Extractor(transform=tr, mode="furthest", num_pairs=4)
+    est_spat = TransformerEstimator(
+        input_dim=fe_csipd.feature_dim,
+        transform=tr,
+        max_sources=4,
+        num_input_channels=4,
+        causal=False,
+        chunk_size=3,
+        subsample=5,
+        embed_dim=16,
+        n_heads=2,
+        ff_inner=32,
+        n_layers=1,
+        dropout=0.0,
+    )
+    osc_perm = OSCmodule(
+        transform=tr,
+        feature_extractor=fe_csipd,
+        source_count_estimator=est_spat,
+        permute_channels=True,
+    )
+    osc_perm.train()
+
+    torch.manual_seed(2026)
+    pos_unique = torch.tensor(
+        [
+            [0.00, 0.00, 0.0],
+            [0.03, 0.01, 0.0],
+            [0.07, 0.02, 0.0],
+            [0.12, -0.03, 0.0],
+            [0.19, 0.05, 0.0],
+            [0.27, -0.06, 0.0],
+            [0.37, 0.09, 0.0],
+            [0.50, 0.14, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    # Encode channel physical slot into x's DC/sinusoid signature to verify 1:1 permutation alignment
+    t_axis = torch.arange(16000, dtype=torch.float32) / 16000.0
+    x_sig = torch.stack([torch.sin(2.0 * math.pi * (120.0 + 40.0 * k) * t_axis) for k in range(8)])
+    perm_batch = {
+        "input": x_sig.unsqueeze(0),
+        "mic_lengths": torch.tensor([8], dtype=torch.long),
+        "time_lengths": torch.tensor([16000], dtype=torch.long),
+        "mic_pos": pos_unique.unsqueeze(0).clone(),
+        "meta": {"source_count": [torch.zeros(100, dtype=torch.long)]},
+    }
+    captured_feats: list[torch.Tensor] = []
+    with patch.object(
+        osc_perm.feature_extractor,
+        "forward_stft",
+        wraps=osc_perm.feature_extractor.forward_stft,
+    ) as wrap_fwd:
+        _ = osc_perm(perm_batch)
+        out_feats = wrap_fwd.call_args
+        _ = out_feats
+        captured_feats.append(perm_batch["mic_pos"][0].clone())
+    permuted_pos = captured_feats[0]
+    # Every coordinate in permuted_pos must be an exact permutation of pos_unique
+    orig_dists = torch.sort(torch.pdist(pos_unique)).values
+    perm_dists = torch.sort(torch.pdist(permuted_pos)).values
+    assert torch.allclose(orig_dists, perm_dists, atol=1e-6)
+    # Directly verify x and mic_pos received the SAME permutation inside forward()
+    seen_x: list[torch.Tensor] = []
+    orig_encode = osc_perm.transform.encode
+
+    def _capture_encode(inp: torch.Tensor) -> torch.Tensor:
+        seen_x.append(inp.detach().clone())
+        return orig_encode(inp)
+
+    with patch.object(osc_perm.transform, "encode", side_effect=_capture_encode):
+        b_copy = {
+            "input": x_sig.unsqueeze(0).clone(),
+            "mic_lengths": torch.tensor([8], dtype=torch.long),
+            "time_lengths": torch.tensor([16000], dtype=torch.long),
+            "mic_pos": pos_unique.unsqueeze(0).clone(),
+            "meta": {"source_count": [torch.zeros(100, dtype=torch.long)]},
+        }
+        _ = osc_perm(b_copy)
+    permuted_x = seen_x[0][0]
+    aligned_pos = b_copy["mic_pos"][0]
+    recovered_perm = [
+        int(torch.argmin(torch.norm(permuted_x[j] - x_sig, dim=-1)).item())
+        for j in range(8)
+    ]
+    assert torch.allclose(aligned_pos, pos_unique[recovered_perm], atol=1e-6)
+
+    # 4. DynamicChunkDataset lazy AMI backfill (without mic_pos saved on disk) + raw_audio_collate_fn
+    split_dir = tmp_path / "train"
+    split_dir.mkdir(parents=True)
+    for key, n_mics, m_id, arr_id in (
+        ("IS1008a_Array2", 4, "IS1008a", "Array2"),
+        ("EN2001a_Array1", 8, "EN2001a", "Array1"),
+    ):
+        np.save(split_dir / f"{key}_audio.npy", np.random.randn(n_mics, 3200).astype(np.float32))
+        np.save(split_dir / f"{key}_sad.npy", np.zeros((2, 3200), dtype=bool))
+        torch.save({"meeting_id": m_id, "array_id": arr_id, "sampling_frequency": 16000}, split_dir / f"{key}_meta.pt")
+
+    ds = DynamicChunkDataset(
+        data_dir=split_dir,
+        split="train",
+        chunk_length_s=0.2,
+        min_context_s=0.1,
+        train_items_per_epoch=4,
+        augmentation={"enabled": False},
+        fs=16000,
+        transform=tr,
+    )
+    items = [ds[i] for i in range(2)]
+    assert all("mic_pos" in it for it in items)
+    collated = raw_audio_collate_fn(items)
+    assert collated["mic_pos"].shape == (2, int(collated["mic_lengths"].max().item()), 3)

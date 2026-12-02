@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import TypedDict, Unpack
 
 import mat73
+import numpy as np
 import torch
 import torchaudio
 from tqdm import tqdm
@@ -46,6 +47,62 @@ MICROPHONE_CHANNEL_MAPPING = {
     "BTE_IE_EM": list(range(42)),
     "6_emics_centered": [20, 21, 26, 27, 32, 33],  # [15, 16, 21, 22, 27, 28],
 }
+
+
+def _build_brudex_channel_coords_m() -> np.ndarray:
+    """Builds canonical 3D coordinates ``(3, 42)`` for all BRUDEX channels in meters.
+
+    Coordinates are centered at the KEMAR 45 BM dummy head (facing ``+y`` in the
+    xy-plane, ``z = 0``), using 143 mm bitragion breadth for in-ear microphones
+    (``H5``, ``H6``), 15 mm front-to-rear BTE spacing (``H1``–``H4``), and the
+    0.95 m 6x6 external microphone grid (``E1``–``E36``) relative to KEMAR at
+    ``(2.90, 3.50)`` m.
+
+    Returns:
+        np.ndarray: Coordinate array of shape ``(3, 42)`` (``np.float32``).
+    """
+    coords = np.zeros((3, 42), dtype=np.float32)
+    # 0-3: BTE front left, BTE rear left, BTE front right, BTE rear right
+    coords[:, 0] = [-0.0800, 0.0075, 0.0]
+    coords[:, 1] = [-0.0800, -0.0075, 0.0]
+    coords[:, 2] = [0.0800, 0.0075, 0.0]
+    coords[:, 3] = [0.0800, -0.0075, 0.0]
+    # 4-5: In-ear left, In-ear right (143 mm KEMAR 45 BM bitragion breadth)
+    coords[:, 4] = [-0.0715, 0.0000, 0.0]
+    coords[:, 5] = [0.0715, 0.0000, 0.0]
+    # 6-41: External microphones E1..E36 (6x6 grid with 0.95 m spacing)
+    for e_idx in range(36):
+        row = e_idx // 6
+        col = e_idx % 6
+        coords[0, 6 + e_idx] = (0.75 + 0.95 * col) - 2.90
+        coords[1, 6 + e_idx] = (0.80 + 0.95 * row) - 3.50
+        coords[2, 6 + e_idx] = 0.0
+    return coords
+
+
+BRUDEX_CHANNEL_COORDS_M: np.ndarray = _build_brudex_channel_coords_m()
+
+
+def get_brudex_mic_pos(microphone_array: str) -> np.ndarray:
+    """Returns 3D coordinates ``(3, M)`` in meters for a BRUDEX microphone subset.
+
+    Args:
+        microphone_array (str): Array subset name from ``MICROPHONE_CHANNEL_MAPPING``
+            (e.g., ``"BTE_IE"``, ``"BTE"``, ``"BTE_front"``, ``"BTE_left_IE_right"``).
+
+    Returns:
+        np.ndarray: Coordinate array of shape ``(3, M)`` (``np.float32``).
+
+    Raises:
+        KeyError: If ``microphone_array`` is not in ``MICROPHONE_CHANNEL_MAPPING``.
+    """
+    if microphone_array not in MICROPHONE_CHANNEL_MAPPING:
+        raise KeyError(
+            f"Unknown BRUDEX microphone_array '{microphone_array}'. "
+            f"Valid options: {sorted(MICROPHONE_CHANNEL_MAPPING.keys())}"
+        )
+    mic_indices = MICROPHONE_CHANNEL_MAPPING[microphone_array]
+    return BRUDEX_CHANNEL_COORDS_M[:, mic_indices].astype(np.float32, copy=True)
 
 
 class BrudexRIRsDB(BaseRIRsDB):

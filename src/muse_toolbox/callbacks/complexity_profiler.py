@@ -13,6 +13,7 @@ from lightning.pytorch import Callback, LightningModule, Trainer
 from torch.utils.flop_counter import FlopCounterMode
 
 from muse_toolbox.callbacks.profile_utils import (
+    build_default_mic_pos,
     is_callback_enabled,
     log_summary_dict,
     resolve_profile_context,
@@ -54,6 +55,7 @@ def _build_sequential_chunk_batches(
     recording = torch.randn(1, num_channels, total_len, device=device) * 0.2
     mic_lengths = torch.tensor([num_channels], dtype=torch.long, device=device)
     time_lengths = torch.tensor([num_samples], dtype=torch.long, device=device)
+    mic_pos = build_default_mic_pos(num_channels, batch_size=1, device=device)
 
     batches: list[dict[str, Any]] = []
     for k in range(num_chunks):
@@ -64,6 +66,7 @@ def _build_sequential_chunk_batches(
                 "input": chunk_audio,
                 "mic_lengths": mic_lengths,
                 "time_lengths": time_lengths,
+                "mic_pos": mic_pos,
                 "meta": {
                     "recording_id": ["__profile_rec__"],
                     "start_sample": [start_sample],
