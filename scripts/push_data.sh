@@ -16,11 +16,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOCAL_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+LOCAL_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
 
-if [[ -f "${SCRIPT_DIR}/rosa_config.env" ]]; then
-  # shellcheck source=rosa_config.env
-  source "${SCRIPT_DIR}/rosa_config.env"
+if [[ -f "${LOCAL_ROOT}/scripts/hpc/rosa_config.env" ]]; then
+  # shellcheck source=hpc/rosa_config.env
+  source "${LOCAL_ROOT}/scripts/hpc/rosa_config.env"
 fi
 
 declare -A TARGET_SSH=(

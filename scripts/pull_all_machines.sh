@@ -13,7 +13,7 @@ BRANCH="${1:-main}"
 
 # Local repo path on ysera (auto-detected if script lives in scripts/hpc/)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOCAL_REPO="${LOCAL_REPO:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+LOCAL_REPO="${LOCAL_REPO:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)}"
 
 # Remote hosts and their repo paths
 declare -A REMOTES=(

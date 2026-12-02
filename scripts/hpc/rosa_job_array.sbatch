@@ -50,6 +50,7 @@ export TORCH_HOME="${ROSA_CACHE_DIR}/torch"
 export WANDB_CACHE_DIR="${ROSA_CACHE_DIR}/wandb"
 export WANDB_DIR="${ROSA_REPO_DIR}/outputs"
 export MPLCONFIGDIR="${TMPDIR:-/tmp}/mpl_${SLURM_JOB_ID:-$$}"
+export HYDRA_FULL_ERROR=1
 mkdir -p "${MPLCONFIGDIR}"
 
 case "${WANDB_MODE_POLICY}" in
