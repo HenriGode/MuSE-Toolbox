@@ -137,6 +137,8 @@ fi
 if [[ "${SMOKE}" == "true" ]]; then
   EXP_NAME="J3_rosa_smoke_test"
   TIME_LIMIT="00:30:00"
+  CPUS="8"
+  MEM="32G"
 fi
 
 # Build task lines (from custom manifest or built-in preset)
@@ -184,7 +186,7 @@ if [[ "${NUM_TASKS}" -lt 1 ]]; then
 fi
 
 if [[ "${SMOKE}" == "true" ]]; then
-  SMOKE_SUFFIX="+trainer.max_epochs=2 +trainer.limit_train_batches=8 +trainer.limit_val_batches=4 +trainer.limit_test_batches=32"
+  SMOKE_SUFFIX="++trainer.max_epochs=2 ++trainer.limit_train_batches=8 ++trainer.limit_val_batches=4 ++trainer.limit_test_batches=32"
   for idx in "${!TASK_LINES[@]}"; do
     TASK_LINES[$idx]="${TASK_LINES[$idx]} ${SMOKE_SUFFIX}"
   done
