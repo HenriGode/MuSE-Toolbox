@@ -167,6 +167,7 @@ class AMIDataModule(BaseDataModule):
             single_channel_expansion=self.single_channel_expansion,
             seed=self.seed if self.seed is not None else 777,
             index_subset_tag=self._get_index_subset_tag(),
+            include_sad_tensors=self.include_sad_tensors,
         )
 
     def _get_database_managers(self) -> list[Any]:

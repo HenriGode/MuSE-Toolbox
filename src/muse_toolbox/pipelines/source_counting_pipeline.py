@@ -341,6 +341,8 @@ def run_source_counting_pipeline(cfg: DictConfig) -> str | None:
         and hasattr(datamodule, "set_single_channel_expansion")
     ):
         cast(Any, datamodule).set_single_channel_expansion(model_is_single_channel)
+    if hasattr(datamodule, "set_include_sad_tensors"):
+        cast(Any, datamodule).set_include_sad_tensors(False)
     
     # 3. Setup Logger
     logger: Logger | None = None
@@ -390,6 +392,8 @@ def run_source_counting_pipeline(cfg: DictConfig) -> str | None:
         test_dataloaders = []
 
         for ds_name, test_dm, ds_ms in test_entries:
+            if hasattr(test_dm, "set_include_sad_tensors"):
+                cast(Any, test_dm).set_include_sad_tensors(False)
             log.info(
                 f"Preparing test DataModule '{ds_name}' (id={getattr(test_dm, 'id', ds_name)}, max_sources={ds_ms})..."
             )

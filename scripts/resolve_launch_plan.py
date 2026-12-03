@@ -1,0 +1,207 @@
+"""CLI bridge used by ``scripts/launch.sh`` to validate YAML configs and assign GPUs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+import shlex
+import sys
+from typing import Any
+
+from muse_toolbox.utils.launch_utils import (
+    RunSpec,
+    assign_runs_to_gpus,
+    collect_run_yaml_paths,
+    format_gpu_table,
+    parse_nvidia_smi_output,
+    resolve_run_specs,
+)
+
+log = logging.getLogger(__name__)
+
+
+def _read_text_arg(value: str | None) -> str:
+    """Reads text directly from a file path if it exists, otherwise returns string."""
+    if not value:
+        return ""
+    p = Path(value)
+    if p.is_file():
+        return p.read_text(encoding="utf-8")
+    return value
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Constructs the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Validate MuSE-Toolbox run YAMLs and compute VRAM-aware GPU plans."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["validate", "plan-gpus", "print-gpus"],
+        required=True,
+        help="Execution mode.",
+    )
+    parser.add_argument(
+        "--project-root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Path to MuSE-Toolbox repository root.",
+    )
+    parser.add_argument(
+        "--inputs",
+        nargs="*",
+        default=[],
+        help="Experiment YAML files or directories.",
+    )
+    parser.add_argument(
+        "--override",
+        action="append",
+        default=[],
+        help="Extra Hydra CLI override (repeatable).",
+    )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="Append 2-epoch smoke-test overrides.",
+    )
+    parser.add_argument(
+        "--smoke-exp",
+        default="J3_smoke_test",
+        help="Experiment/WandB project name used with --smoke.",
+    )
+    parser.add_argument(
+        "--gpu-csv",
+        default=None,
+        help="File path (or inline text) containing nvidia-smi --query-gpu CSV.",
+    )
+    parser.add_argument(
+        "--apps-csv",
+        default=None,
+        help="File path (or inline text) containing nvidia-smi --query-compute-apps CSV.",
+    )
+    parser.add_argument(
+        "--gpus",
+        default=None,
+        help="Optional comma-separated manual GPU indices.",
+    )
+    parser.add_argument(
+        "--prefer-fastest",
+        action="store_true",
+        help="Prefer highest-VRAM compatible GPUs instead of best-fit.",
+    )
+    parser.add_argument(
+        "--no-queue",
+        action="store_true",
+        help="Fail instead of queuing overflow runs onto compatible GPUs.",
+    )
+    parser.add_argument(
+        "--ignore-vram",
+        action="store_true",
+        help="Bypass min_vram_gb checks (architecture checks remain active).",
+    )
+    parser.add_argument(
+        "--min-compute-cap",
+        type=float,
+        default=7.0,
+        help="Minimum CUDA compute capability (default: 7.0).",
+    )
+    parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help="Optional output path to write JSON payload.",
+    )
+    return parser
+
+
+def _specs_from_inputs(args: argparse.Namespace) -> list[RunSpec]:
+    """Collects and resolves RunSpec objects from CLI arguments."""
+    yaml_paths = collect_run_yaml_paths(args.inputs, args.project_root)
+    return resolve_run_specs(
+        yaml_paths=yaml_paths,
+        project_root=args.project_root,
+        extra_overrides=args.override,
+        smoke=bool(args.smoke),
+        smoke_exp_name=str(args.smoke_exp),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for CLI plan resolution."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(levelname)s] %(message)s",
+        stream=sys.stderr,
+    )
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.mode == "print-gpus":
+            gpus = parse_nvidia_smi_output(
+                _read_text_arg(args.gpu_csv), _read_text_arg(args.apps_csv)
+            )
+            print(format_gpu_table(gpus, min_compute_cap=args.min_compute_cap))
+            return 0
+
+        if not args.inputs:
+            parser.error("--inputs is required for validate and plan-gpus modes.")
+
+        runs = _specs_from_inputs(args)
+        payload: dict[str, Any] = {
+            "runs": [
+                {
+                    **r.to_dict(),
+                    "hydra_cmd_str": " ".join(shlex.quote(x) for x in r.hydra_args),
+                }
+                for r in runs
+            ]
+        }
+
+        if args.mode == "plan-gpus":
+            gpus = parse_nvidia_smi_output(
+                _read_text_arg(args.gpu_csv), _read_text_arg(args.apps_csv)
+            )
+            manual_ids: list[int] | None = None
+            if args.gpus:
+                manual_ids = [int(tok.strip()) for tok in args.gpus.split(",") if tok.strip()]
+
+            assigned = assign_runs_to_gpus(
+                runs=runs,
+                gpus=gpus,
+                manual_gpu_ids=manual_ids,
+                prefer_fastest=bool(args.prefer_fastest),
+                allow_queue=not bool(args.no_queue),
+                ignore_vram=bool(args.ignore_vram),
+                min_compute_cap=float(args.min_compute_cap),
+            )
+            payload["gpu_table"] = format_gpu_table(
+                gpus, min_compute_cap=args.min_compute_cap
+            )
+            payload["assignments"] = {
+                str(gid): [
+                    {
+                        **r.to_dict(),
+                        "hydra_cmd_str": " ".join(shlex.quote(x) for x in r.hydra_args),
+                    }
+                    for r in q
+                ]
+                for gid, q in assigned.items()
+            }
+
+        json_text = json.dumps(payload, indent=2)
+        if args.output_json is not None:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
+            args.output_json.write_text(json_text, encoding="utf-8")
+        else:
+            print(json_text)
+        return 0
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

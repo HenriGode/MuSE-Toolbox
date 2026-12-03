@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# DEPRECATED: Use 'bash scripts/launch.sh nefarian experiments/source_counting/journal3_transformer/cornells_baselines/<run>.yaml' instead.
 # ==============================================================================
 # Direct GPU / tmux Launcher on Nefarian — Journal 3 Transformer Experiments
 # ==============================================================================
@@ -21,7 +22,7 @@ REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
 
 # Target server defaults (override via env vars to reuse on onyxia if desired)
 TARGET_HOST="${TARGET_HOST:-nefarian}"
-TARGET_DATA_DIR="${TARGET_DATA_DIR:-/data2/Henri}"
+TARGET_DATA_DIR="${TARGET_DATA_DIR:-/data3/Henri}"
 TARGET_REPO_DIR="${TARGET_REPO_DIR:-${TARGET_DATA_DIR}/MuSE-Toolbox}"
 TARGET_CACHE_DIR="${TARGET_CACHE_DIR:-${TARGET_DATA_DIR}/.cache}"
 CONDA_ENV_NAME="${CONDA_ENV_NAME:-j3}"
@@ -283,6 +284,14 @@ export MPLCONFIGDIR="/tmp/mpl_\$\$"
 export WANDB_MODE='${WANDB_MODE_RESOLVED}'
 export HYDRA_FULL_ERROR=1
 mkdir -p "\${MPLCONFIGDIR}"
+
+# Raise soft open-file limit to hard limit (avoids EMFILE on large mmap datasets)
+HARD_NOFILE="\$(ulimit -Hn 2>/dev/null || echo '')"
+if [[ -n "\${HARD_NOFILE}" && "\${HARD_NOFILE}" != "unlimited" ]]; then
+  ulimit -n "\${HARD_NOFILE}" 2>/dev/null || true
+elif [[ "\${HARD_NOFILE}" == "unlimited" ]]; then
+  ulimit -n 65536 2>/dev/null || true
+fi
 
 PYTHON_BIN='${PYTHON_BIN}'
 TRAIN_SCRIPT='${TRAIN_SCRIPT}'

@@ -1,0 +1,15 @@
+# @package _global_
+defaults:
+  - _base
+  - override /model: osc_fusion
+
+model:
+  source_count_estimator:
+    fusion_mode: film
+    causal: false
+  cond_feature_extractor:
+    mode: furthest
+    num_pairs: 4
+
+resources:
+  min_vram_gb: 8

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# DEPRECATED: Use 'bash scripts/launch.sh rosa experiments/source_counting/journal3_transformer/cornells_baselines/<run>.yaml' instead.
 # ==============================================================================
 # Native Slurm Launcher on ROSA — Journal 3 Transformer Experiments
 # ==============================================================================

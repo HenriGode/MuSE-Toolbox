@@ -1,4 +1,5 @@
-d#!/usr/bin/env bash
+#!/usr/bin/env bash
+# DEPRECATED: Use 'bash scripts/launch.sh ysera experiments/source_counting/journal3_transformer/cornells_baselines/<run>.yaml --smoke' instead.
 # ==============================================================================
 # End-to-End Smoke Test Launcher — 3 Non-Causal Cornell AMI 8-ch Baselines
 # ==============================================================================

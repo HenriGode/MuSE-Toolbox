@@ -1,0 +1,27 @@
+# @package _global_
+defaults:
+  - override /dataset: ami
+  - override /transform: default
+  - override /trainer: default
+  - override /logger: wandb
+
+experiment_name: J3_cornell_ami_baselines
+
+logger:
+  project: J3_cornell_ami_baselines
+
+dataset:
+  only_8ch_circular: true
+  batch_size: 16
+  chunk_length_s: 5.0
+  min_context_s: 2.5
+  eval_chunk_length_s: 3.0
+  eval_min_context_s: 1.5
+
+trainer:
+  max_epochs: 100
+  precision: "bf16-mixed"
+
+resources:
+  min_vram_gb: 8
+  min_ram_gb: 48

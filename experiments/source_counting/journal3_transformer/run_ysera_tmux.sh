@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# DEPRECATED: Use 'bash scripts/launch.sh ysera experiments/source_counting/journal3_transformer/cornells_baselines/<run>.yaml' instead.
 # ==============================================================================
 # Local Multi-GPU Tmux Launcher (Ysera) — Journal 3 Transformer Baselines
 # ==============================================================================

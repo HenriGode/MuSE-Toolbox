@@ -31,7 +31,7 @@ declare -A TARGET_SSH=(
 
 declare -A TARGET_REPO=(
   ["rosa"]="${ROSA_REPO_DIR:-/dss/work/rofo6708/MuSE-Toolbox}"
-  ["nefarian"]="/data2/Henri/MuSE-Toolbox"
+  ["nefarian"]="/data3/Henri/MuSE-Toolbox"
   ["onyxia"]="/data3/Henri/MuSE-Toolbox"
 )
 

@@ -53,6 +53,14 @@ export MPLCONFIGDIR="${TMPDIR:-/tmp}/mpl_${SLURM_JOB_ID:-$$}"
 export HYDRA_FULL_ERROR=1
 mkdir -p "${MPLCONFIGDIR}"
 
+# Raise soft open-file limit to hard limit (avoids EMFILE on large mmap datasets)
+HARD_NOFILE="$(ulimit -Hn 2>/dev/null || echo '')"
+if [[ -n "${HARD_NOFILE}" && "${HARD_NOFILE}" != "unlimited" ]]; then
+  ulimit -n "${HARD_NOFILE}" 2>/dev/null || true
+elif [[ "${HARD_NOFILE}" == "unlimited" ]]; then
+  ulimit -n 65536 2>/dev/null || true
+fi
+
 case "${WANDB_MODE_POLICY}" in
   offline)
     export WANDB_MODE=offline

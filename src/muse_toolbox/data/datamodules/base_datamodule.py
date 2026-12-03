@@ -55,6 +55,7 @@ class BaseDataModule(pl.LightningDataModule, ABC):
         precomputed_id: str | None = None,
         mic_count_probs: dict[int, float] | None = None,
         single_channel_expansion: bool | None = None,
+        include_sad_tensors: bool = True,
         **kwargs
     ) -> None:
         """Initializes the BaseDataModule.
@@ -90,6 +91,9 @@ class BaseDataModule(pl.LightningDataModule, ABC):
                 single-channel stream sampling/expansion in `DynamicChunkDataset`.
                 When ``None``, the pipeline sets it automatically from the model's
                 `is_single_channel_system` property.
+            include_sad_tensors (bool, optional): Whether `DynamicChunkDataset`
+                attaches per-speaker ``"sad_samples"`` and ``"sad_frames"`` tensors
+                to batch metadata. Defaults to ``True``.
         """
         super().__init__()
         self.data_dir = Path(data_dir)
@@ -117,6 +121,7 @@ class BaseDataModule(pl.LightningDataModule, ABC):
             else None
         )
         self.single_channel_expansion: bool = bool(single_channel_expansion or False)
+        self.include_sad_tensors: bool = bool(include_sad_tensors)
 
         self.data_is_prepared = False
         self.precomputed_dir = self.data_dir / "datasets" / (self.precomputed_id or self.id)
@@ -129,6 +134,15 @@ class BaseDataModule(pl.LightningDataModule, ABC):
         """
         if self._explicit_single_channel_expansion is None:
             self.single_channel_expansion = bool(enabled)
+
+    def set_include_sad_tensors(self, enabled: bool) -> None:
+        """Controls whether datasets emit per-speaker SAD tensors in batch metadata.
+
+        Args:
+            enabled (bool): If ``False``, omits ``"sad_samples"`` and ``"sad_frames"``
+                from ``DynamicChunkDataset`` metadata (preserving ``"source_count"``).
+        """
+        self.include_sad_tensors = bool(enabled)
 
     # --- Abstract methods for subclasses to implement ---
     @abstractmethod
@@ -304,6 +318,7 @@ class BaseDataModule(pl.LightningDataModule, ABC):
             mic_count_probs=self.mic_count_probs,
             single_channel_expansion=self.single_channel_expansion,
             seed=self.seed if self.seed is not None else 777,
+            include_sad_tensors=self.include_sad_tensors,
         )
 
     def train_dataloader(self) -> DataLoader:

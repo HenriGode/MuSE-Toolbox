@@ -427,3 +427,118 @@ def test_furthest_pairs_baselines_synchronized_permutation_and_callbacks(
     assert all("mic_pos" in it for it in items)
     collated = raw_audio_collate_fn(items)
     assert collated["mic_pos"].shape == (2, int(collated["mic_lengths"].max().item()), 3)
+
+
+def test_include_sad_tensors_toggle_preserves_loss_eval_and_metrics(tmp_path: Path) -> None:
+    """Verifies ``include_sad_tensors=False`` omits heavy SAD tensors without altering source counting."""
+    import random
+
+    import numpy as np
+    from torch.utils.data import DataLoader
+
+    from muse_toolbox.data.components.collate import raw_audio_collate_fn
+    from muse_toolbox.data.components.dynamic_chunk_dataset import DynamicChunkDataset
+    from muse_toolbox.models.components.feature_extractors.log_mel import (
+        LogMel_Feature_Extractor,
+    )
+    from muse_toolbox.models.source_counting.estimators.transformer_estimator import (
+        TransformerEstimator,
+    )
+    from muse_toolbox.models.source_counting.osc import OSCmodule
+    from muse_toolbox.utils.dsp.transforms import STFTtransform
+
+    rng = np.random.default_rng(123)
+    split_dir = tmp_path / "val"
+    split_dir.mkdir(parents=True)
+    num_samples = 48000  # 3.0 s -> 300 frames at 10 ms hop
+    audio_arr = rng.standard_normal((8, num_samples)).astype(np.float32)
+    sad_arr = np.zeros((3, num_samples), dtype=bool)
+    sad_arr[0, 1600:32000] = True
+    sad_arr[1, 16000:40000] = True
+    sad_arr[2, 24000:46000] = True
+    np.save(split_dir / "EN2001a_Array1_audio.npy", audio_arr)
+    np.save(split_dir / "EN2001a_Array1_sad.npy", sad_arr)
+    torch.save(
+        {
+            "meeting_id": "EN2001a",
+            "array_id": "Array1",
+            "sampling_frequency": 16000,
+        },
+        split_dir / "EN2001a_Array1_meta.pt",
+    )
+
+    tr = STFTtransform(frame_length=0.025, frame_shift=0.010, sampling_frequency=16000.0)
+
+    random.seed(42)
+    ds_with_sad = DynamicChunkDataset(
+        data_dir=split_dir,
+        split="val",
+        chunk_length_s=3.0,
+        min_context_s=1.5,
+        train_items_per_epoch=None,
+        augmentation={"enabled": False},
+        fs=16000,
+        transform=tr,
+        include_sad_tensors=True,
+    )
+    random.seed(42)
+    ds_no_sad = DynamicChunkDataset(
+        data_dir=split_dir,
+        split="val",
+        chunk_length_s=3.0,
+        min_context_s=1.5,
+        train_items_per_epoch=None,
+        augmentation={"enabled": False},
+        fs=16000,
+        transform=tr,
+        include_sad_tensors=False,
+    )
+
+    assert len(ds_with_sad) == len(ds_no_sad) == 1
+    item_with = ds_with_sad[0]
+    item_without = ds_no_sad[0]
+
+    assert "sad_samples" in item_with["meta"] and "sad_frames" in item_with["meta"]
+    assert "sad_samples" not in item_without["meta"]
+    assert "sad_frames" not in item_without["meta"]
+    assert torch.equal(item_without["input"], item_with["input"])
+    assert torch.equal(item_without["mic_pos"], item_with["mic_pos"])
+    assert torch.equal(item_without["meta"]["source_count"], item_with["meta"]["source_count"])
+
+    dl_no_sad = DataLoader(
+        ds_no_sad,
+        batch_size=1,
+        num_workers=2,
+        shuffle=False,
+        collate_fn=raw_audio_collate_fn,
+    )
+    batch = next(iter(dl_no_sad))
+    assert "sad_samples" not in batch["meta"]
+    assert "sad_frames" not in batch["meta"]
+
+    fe = LogMel_Feature_Extractor(transform=tr, mode="ref", ref_channel=0, n_mels=80)
+    est = TransformerEstimator(
+        input_dim=80,
+        transform=tr,
+        max_sources=4,
+        causal=False,
+        embed_dim=32,
+        n_heads=4,
+        ff_inner=64,
+        n_layers=1,
+    )
+    osc = OSCmodule(
+        transform=tr,
+        feature_extractor=fe,
+        source_count_estimator=est,
+        permute_channels=False,
+        metrics_val={"AveragePrecision": {"max_sources": 4}, "Accuracy": {}},
+    )
+    osc.eval()
+    with torch.no_grad():
+        loss_dict, processed = osc._common_step(batch, 0, "val")
+        assert torch.isfinite(loss_dict["loss"])
+        prepared = osc._prepare_eval_estimates_and_targets(processed, "val")
+        osc._metric_step(processed, 0, "val", prepared=prepared)
+        computed = osc.metric_collections["val"].compute()
+        assert "mAP" in computed and "Accuracy" in computed

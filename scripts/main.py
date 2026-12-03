@@ -16,7 +16,11 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import logging
 import hydra
 import torch
+import torch.multiprocessing as mp
 from omegaconf import DictConfig, OmegaConf
+
+if "file_system" in mp.get_all_sharing_strategies():
+    mp.set_sharing_strategy("file_system")
 
 from muse_toolbox.pipelines.source_counting_pipeline import run_source_counting_pipeline
 from muse_toolbox.pipelines.rtf_estimation_pipeline import run_rtf_estimation_pipeline
@@ -50,6 +54,7 @@ def main(cfg: DictConfig) -> None:
     matmul_precision = cfg.get("matmul_precision", "highest")
     torch.set_float32_matmul_precision(matmul_precision)
     log.info(f"PyTorch matmul precision set to: {matmul_precision}")
+    log.info(f"PyTorch multiprocessing sharing strategy: {mp.get_sharing_strategy()}")
     
     task = cfg.get("task", "source_counting")
     log.info(f"Starting MuSE-Toolbox Experiment with task: {task}")

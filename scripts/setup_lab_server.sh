@@ -3,7 +3,7 @@
 # One-Time / Idempotent Lab Server Environment & Repository Setup Script
 # ==============================================================================
 # Bootstraps MuSE-Toolbox on non-Slurm GPU servers (e.g., nefarian, onyxia).
-# Places the repo, datasets, outputs, and caches in /data2/Henri, while
+# Places the repo, datasets, outputs, and caches in /data3/Henri, while
 # installing `j3` as a standard named Conda environment.
 #
 # Usage:
@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-DATA_DIR="${DATA_DIR:-/data2/Henri}"
+DATA_DIR="${DATA_DIR:-/data3/Henri}"
 REPO_DIR="${REPO_DIR:-${DATA_DIR}/MuSE-Toolbox}"
 CACHE_DIR="${CACHE_DIR:-${DATA_DIR}/.cache}"
 CONDA_ENV_NAME="${CONDA_ENV_NAME:-j3}"
@@ -40,7 +40,7 @@ echo "  Conda Env:   ${CONDA_ENV_NAME}"
 echo "  Cache Dir:   ${CACHE_DIR}"
 echo ""
 
-# Create persistent storage & caches on /data2
+# Create persistent storage & caches on /data3
 mkdir -p \
   "${DATA_DIR}" \
   "${CACHE_DIR}/conda_pkgs" \

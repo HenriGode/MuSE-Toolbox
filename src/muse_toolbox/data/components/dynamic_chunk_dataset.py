@@ -189,6 +189,7 @@ class DynamicChunkDataset(Dataset):
         single_channel_expansion: bool = False,
         seed: int = 777,
         index_subset_tag: str | None = None,
+        include_sad_tensors: bool = True,
     ) -> None:
         """Initializes the DynamicChunkDataset.
 
@@ -228,6 +229,11 @@ class DynamicChunkDataset(Dataset):
             index_subset_tag (str | None, optional): Optional subset identifier appended
                 to the cached single-speaker augmentation index filename (e.g.,
                 ``"8ch_circular"``). Defaults to ``None``.
+            include_sad_tensors (bool, optional): Whether to attach per-speaker sample-
+                and frame-level activity tensors (``"sad_samples"``, ``"sad_frames"``)
+                to item metadata. Disable for source-counting tasks (which only consume
+                ``"source_count"``) to eliminate unnecessary DataLoader IPC tensor copies.
+                Defaults to ``True``.
 
         Raises:
             ValueError: If the active hop duration `chunk_length_s - min_context_s`
@@ -268,6 +274,7 @@ class DynamicChunkDataset(Dataset):
         self.single_channel_expansion = bool(single_channel_expansion)
         self.seed = int(seed)
         self.index_subset_tag = index_subset_tag
+        self.include_sad_tensors = bool(include_sad_tensors)
 
         self.chunk_samples = int(round(self.chunk_length_s * self.fs))
         self.hop_samples = int(round((self.chunk_length_s - self.min_context_s) * self.fs))
@@ -910,30 +917,38 @@ class DynamicChunkDataset(Dataset):
             base_meta["segments"] = new_segments
 
         # Generate downstream ground-truth labels mathematically from sample-level SAD
+        sad_frames: torch.Tensor | None = None
         if self.transform is not None:
-            sad_frames = self.transform.samples2frames_quantity(sad_tensor, dim=1)
-            source_count = sad_frames.sum(dim=0)
+            if self.include_sad_tensors:
+                sad_frames = self.transform.samples2frames_quantity(sad_tensor, dim=1)
+                source_count = sad_frames.sum(dim=0)
+            else:
+                # samples2frames_quantity selects exact causal right-edge indices along time,
+                # so summing across speakers before vs. after indexing is identical.
+                source_count = self.transform.samples2frames_quantity(
+                    sad_tensor.sum(dim=0), dim=0
+                )
         else:
-            sad_frames = None
             source_count = sad_tensor.sum(dim=0)
 
-        base_meta.update(
-            {
-                "scenario_id": f"{recording_id}_{start_time:.2f}",
-                "recording_id": recording_id,
-                "num_mics": num_mics,
-                "mic_indices": list(mic_indices),
-                "start_time": start_time,
-                "start_sample": int(start_idx),
-                "hop_samples": int(self.hop_samples),
-                "chunk_samples": int(audio_tensor.shape[-1]),
-                "is_first_chunk": bool(is_first_chunk),
-                "is_last_chunk": bool(is_last_chunk),
-                "sad_samples": sad_tensor,
-                "sad_frames": sad_frames,
-                "source_count": source_count,
-            }
-        )
+        meta_updates: dict[str, Any] = {
+            "scenario_id": f"{recording_id}_{start_time:.2f}",
+            "recording_id": recording_id,
+            "num_mics": num_mics,
+            "mic_indices": list(mic_indices),
+            "start_time": start_time,
+            "start_sample": int(start_idx),
+            "hop_samples": int(self.hop_samples),
+            "chunk_samples": int(audio_tensor.shape[-1]),
+            "is_first_chunk": bool(is_first_chunk),
+            "is_last_chunk": bool(is_last_chunk),
+            "source_count": source_count,
+        }
+        if self.include_sad_tensors:
+            meta_updates["sad_samples"] = sad_tensor
+            meta_updates["sad_frames"] = sad_frames
+
+        base_meta.update(meta_updates)
 
         mic_pos_tensor = self._to_channel_first_mic_pos(
             scenario_params.get("mic_pos"), num_mics

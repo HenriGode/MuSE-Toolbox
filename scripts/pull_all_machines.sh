@@ -18,7 +18,7 @@ LOCAL_REPO="${LOCAL_REPO:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)}"
 # Remote hosts and their repo paths
 declare -A REMOTES=(
   ["rosa"]="/dss/work/rofo6708/MuSE-Toolbox"
-  ["nefarian"]="/data2/Henri/MuSE-Toolbox"
+  ["nefarian"]="/data3/Henri/MuSE-Toolbox"
   ["onyxia"]="/data3/Henri/MuSE-Toolbox"
 )
 REMOTE_ORDER=("rosa" "nefarian" "onyxia")
