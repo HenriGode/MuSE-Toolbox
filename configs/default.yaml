@@ -22,7 +22,7 @@ predict: False
 predictions_dir: null
 
 paths:
-  root_dir: ${oc.env:PROJECT_ROOT}
+  root_dir: ${oc.env:PROJECT_ROOT,.}
   data_dir: ${paths.root_dir}/data
 
 resources:
@@ -32,7 +32,7 @@ resources:
 
 hydra:
   searchpath:
-    - file://${oc.env:PROJECT_ROOT}
+    - file://${oc.env:PROJECT_ROOT,.}
   run:
     dir: ${paths.root_dir}/outputs/${task}/${experiment_name}/${logger.name}/${now:%Y-%m-%d_%H-%M-%S}
   sweep:

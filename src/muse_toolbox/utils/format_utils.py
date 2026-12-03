@@ -138,6 +138,10 @@ def build_run_name(
             if causal_flag is not None:
                 parts.append("causal" if bool(causal_flag) else "noncausal")
 
+            subsample_val = est_cfg.get("subsample")
+            if subsample_val is not None and int(subsample_val) != 1:
+                parts.append(f"sub{int(subsample_val)}")
+
         if bool(model_cfg.get("permute_channels", False)):
             parts.append("perm")
 

@@ -1,0 +1,35 @@
+# @package _global_
+defaults:
+  - override /dataset: ami
+  - override /transform: default
+  - override /trainer: default
+  - override /logger: wandb
+
+experiment_name: J3_cornell_ami_baselines
+
+logger:
+  project: J3_cornell_ami_baselines
+
+# Strictly causal windowing protocol (journal3.tex Sec. 5):
+# 7.0 s chunks with 2.0 s overlap (5.0 s hop); during val/test OSCmodule
+# automatically selects eval_stitch_mode="causal_burnin", discarding the 2.0 s
+# warmup prefix on subsequent chunks and emitting only the advancing 5.0 s tail.
+dataset:
+  only_8ch_circular: true
+  batch_size: 16
+  chunk_length_s: 7.0
+  min_context_s: 2.0
+  eval_chunk_length_s: 7.0
+  eval_min_context_s: 2.0
+
+trainer:
+  max_epochs: 100
+  precision: "bf16-mixed"
+
+model:
+  source_count_estimator:
+    subsample: 1
+
+resources:
+  min_vram_gb: 8
+  min_ram_gb: 48

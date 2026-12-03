@@ -54,11 +54,45 @@ def test_cornells_baselines_yaml_composition() -> None:
 
     specs = resolve_run_specs(yaml_paths, PROJECT_ROOT)
     expected = [
-        ("ami_8ch_logmel_transformer_noncausal", 4.0),
-        ("ami_8ch_logmel+csipd_transformer_early_noncausal", 12.0),
-        ("ami_8ch_logmel+csipd_transformer_film_noncausal", 22.0),
-        ("ami_8ch_logmel+csipd_fur4_transformer_early_noncausal", 5.0),
-        ("ami_8ch_logmel+csipd_fur4_transformer_film_noncausal", 8.0),
+        ("ami_8ch_logmel_transformer_noncausal_sub10", 4.0),
+        ("ami_8ch_logmel+csipd_transformer_early_noncausal_sub10", 12.0),
+        ("ami_8ch_logmel+csipd_transformer_film_noncausal_sub10", 22.0),
+        ("ami_8ch_logmel+csipd_fur4_transformer_early_noncausal_sub10", 5.0),
+        ("ami_8ch_logmel+csipd_fur4_transformer_film_noncausal_sub10", 8.0),
+    ]
+    for spec, (exp_name, exp_vram) in zip(specs, expected):
+        assert spec.run_name == exp_name
+        assert spec.experiment_name == "J3_cornell_ami_baselines"
+        assert spec.dataset_dir_name == "ami"
+        assert spec.min_vram_gb == exp_vram
+
+
+def test_cornells_baselines_causalized_yaml_composition() -> None:
+    """All 5 causalized baseline YAMLs resolve exact causal names, 7s/2s windowing, and VRAM hints."""
+    causal_dir = (
+        PROJECT_ROOT
+        / "experiments"
+        / "source_counting"
+        / "journal3_transformer"
+        / "cornells_baselines_causalized"
+    )
+    yaml_paths = collect_run_yaml_paths([causal_dir], PROJECT_ROOT)
+    stems = [p.stem for p in yaml_paths]
+    assert stems == [
+        "01_ami_8ch_logmel_causal",
+        "02_ami_8ch_logmel_csipd_all28_early_causal",
+        "03_ami_8ch_logmel_csipd_all28_film_causal",
+        "04_ami_8ch_logmel_csipd_fur4_early_causal",
+        "05_ami_8ch_logmel_csipd_fur4_film_causal",
+    ]
+
+    specs = resolve_run_specs(yaml_paths, PROJECT_ROOT)
+    expected = [
+        ("ami_8ch_logmel_transformer_causal", 4.0),
+        ("ami_8ch_logmel+csipd_transformer_early_causal", 20.0),
+        ("ami_8ch_logmel+csipd_transformer_film_causal", 42.0),
+        ("ami_8ch_logmel+csipd_fur4_transformer_early_causal", 6.0),
+        ("ami_8ch_logmel+csipd_fur4_transformer_film_causal", 8.0),
     ]
     for spec, (exp_name, exp_vram) in zip(specs, expected):
         assert spec.run_name == exp_name

@@ -1684,7 +1684,27 @@ def test_run_name_furthest_pairs_and_resume_ckpt_wiring(tmp_path: Path) -> None:
         from muse_toolbox.utils.format_utils import register_hydra_resolvers
 
         register_hydra_resolvers()
-        assert cfg_fur4.logger.name == "ami_8ch_logmel+csipd_fur4_transformer_early_noncausal"
+        assert (
+            cfg_fur4.logger.name
+            == "ami_8ch_logmel+csipd_fur4_transformer_early_noncausal_sub10"
+        )
+        cfg_sub1 = compose(
+            config_name="default",
+            overrides=[
+                "dataset=ami",
+                "dataset.only_8ch_circular=true",
+                "model=osc_fusion",
+                "model.source_count_estimator.fusion_mode=early",
+                "model.source_count_estimator.causal=true",
+                "model.source_count_estimator.subsample=1",
+                "model.cond_feature_extractor.mode=furthest",
+                "model.cond_feature_extractor.num_pairs=4",
+            ],
+        )
+        assert (
+            cfg_sub1.logger.name
+            == "ami_8ch_logmel+csipd_fur4_transformer_early_causal"
+        )
 
     # Verify load_audio works cleanly and test soundfile fallback path
     wav_path = tmp_path / "test.wav"
