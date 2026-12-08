@@ -294,14 +294,27 @@ class BaseDataModule(pl.LightningDataModule, ABC):
                     torch.save(meta, meta_path)
 
     def setup(self, stage: str | None = None) -> None:
-        if not self.precomputed_dir.exists():
-            raise FileNotFoundError(f"Base data directory not found: {self.precomputed_dir}. Run prepare_data first.")
+        """Initializes split-specific datasets for the requested execution stage.
 
-        if stage == "fit" or stage is None:
-            self.train_ds = self._get_scenario_generator_dataset('train')
-            self.val_ds = self._get_scenario_generator_dataset('val')
-        if stage in ["test"] or stage is None:
-            self.test_ds = self._get_scenario_generator_dataset('test')
+        Args:
+            stage (str | None, optional): Stage name (``"fit"``, ``"train"``,
+                ``"validate"``, ``"val"``, ``"test"``, or ``None`` for all splits).
+                Defaults to ``None``.
+
+        Raises:
+            FileNotFoundError: If ``self.precomputed_dir`` does not exist.
+        """
+        if not self.precomputed_dir.exists():
+            raise FileNotFoundError(
+                f"Base data directory not found: {self.precomputed_dir}. Run prepare_data first."
+            )
+
+        if stage in ("fit", "train") or stage is None:
+            self.train_ds = self._get_scenario_generator_dataset("train")
+        if stage in ("fit", "validate", "val") or stage is None:
+            self.val_ds = self._get_scenario_generator_dataset("val")
+        if stage in ("test",) or stage is None:
+            self.test_ds = self._get_scenario_generator_dataset("test")
             
     def _get_scenario_generator_dataset(self, split: str) -> Dataset:
         return DynamicChunkDataset(

@@ -138,6 +138,18 @@ class ComplexityProfilerCallback(Callback):
         """Profiles model complexity once at the start of training."""
         self._compute_complexity_metrics(trainer, pl_module)
 
+    def on_validation_start(
+        self, trainer: Trainer, pl_module: LightningModule
+    ) -> None:
+        """Profiles model complexity before standalone validation if not yet executed."""
+        from lightning.pytorch.trainer.states import TrainerFn
+
+        if (
+            trainer.state.fn == TrainerFn.VALIDATING
+            and not getattr(trainer, "sanity_checking", False)
+        ):
+            self._compute_complexity_metrics(trainer, pl_module)
+
     def on_test_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Profiles model complexity before testing if not yet executed."""
         self._compute_complexity_metrics(trainer, pl_module)

@@ -51,6 +51,11 @@ from muse_toolbox.utils.dsp import (
     plot_coherence, plot_phaseogram, plot_spectrogram
 )
 from muse_toolbox.utils.audio_utils import load_audio
+from muse_toolbox.utils.frame_outputs import (
+    FrameOutputBuffer,
+    iter_recording_frame_outputs,
+    load_frame_outputs,
+)
 from muse_toolbox.utils.sample_parameter import sample_parameter
 
 __all__ = [
@@ -188,4 +193,7 @@ __all__ = [
     "time_string",
     "CodeTimer",
     "LineTimer",
+    "FrameOutputBuffer",
+    "load_frame_outputs",
+    "iter_recording_frame_outputs",
 ]

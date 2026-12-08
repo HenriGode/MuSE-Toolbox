@@ -41,6 +41,7 @@ metrics_val:
     tolerance_time: 1.0
     past_tolerance_time: 0.0
     causal_mode: "auto"
+    compute_exact_step_metrics: true
   META2DF: {}
   MAE: {}
   MSE: {}
@@ -56,6 +57,7 @@ metrics_test:
     tolerance_time: 1.0
     past_tolerance_time: 0.0
     causal_mode: "auto"
+    compute_exact_step_metrics: true
   META2DF: {}
   MAE: {}
   MSE: {}

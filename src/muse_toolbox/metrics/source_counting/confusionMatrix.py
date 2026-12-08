@@ -1,30 +1,37 @@
+import logging
+from typing import Any
+
+import matplotlib.pyplot as plt
+import pandas as pd
 import torch
 import wandb
-import pandas as pd
 from torchmetrics.classification import MulticlassConfusionMatrix
+
 from muse_toolbox.metrics.base_metric import BaseMetric
-import matplotlib.pyplot as plt
+
+log = logging.getLogger(__name__)
 
 
 class ConfusionMatrix(BaseMetric):
     """Confusion Matrix metric class for source counting.
-    
-    Inherits from `BaseMetric` to generate and log a multi-class 
-    confusion matrix tracking predicted vs actual active sources.
+
+    Inherits from ``BaseMetric`` to generate, store, and log a multi-class
+    confusion matrix tracking predicted versus actual active speakers/sources.
     """
+
     is_differentiable = False
     higher_is_better = None
     full_state_update = True
     requires_reference = True
 
-    def __init__(self, max_sources: int, stage: str, *args, **kwargs):
+    def __init__(self, max_sources: int, stage: str, *args: Any, **kwargs: Any) -> None:
         """Initializes the ConfusionMatrix metric.
 
         Args:
             max_sources (int): The maximum number of sources expected.
-            stage (str): The execution stage (e.g., 'val', 'test') for logging.
-            *args: Variable length arguments passed to BaseMetric.
-            **kwargs: Arbitrary keyword arguments passed to BaseMetric.
+            stage (str): The execution stage (e.g., ``'val'``, ``'test'``) for logging.
+            *args: Variable length arguments passed to ``BaseMetric``.
+            **kwargs: Arbitrary keyword arguments passed to ``BaseMetric``.
         """
         super().__init__(*args, requires_numpy=False, **kwargs)
         self.num_classes = max_sources + 1
@@ -34,6 +41,8 @@ class ConfusionMatrix(BaseMetric):
         self.stage = stage
         self.enabled: bool = True
         self.has_updates: bool = False
+        self._last_conf_matrix: torch.Tensor | None = None
+        self._logged_since_update: bool = False
 
     def _expand_num_classes(self, new_num_classes: int) -> None:
         """Dynamically expands the internal confusion matrix when higher source counts appear.
@@ -103,36 +112,55 @@ class ConfusionMatrix(BaseMetric):
 
         self.conf_matrix_metric.update(pred_counts, true_counts)
         self.has_updates = True
+        self._logged_since_update = False
 
-    def compute(self) -> dict:
-        """Computes the confusion matrix and logs it as a W&B image.
+    def compute(self) -> dict[str, Any]:
+        """Computes the confusion matrix, caches raw counts, and logs a W&B image.
 
-        Returns an empty dictionary as the raw tensor is not suitable for scalar logging.
+        Returns:
+            dict[str, Any]: Empty dictionary because raw matrix tensors are not
+                suitable for scalar epoch logging.
         """
         if not self.enabled or not self.has_updates:
             return {}
 
         conf_matrix = self.conf_matrix_metric.compute()
-        fig, ax = self.conf_matrix_metric.plot(val=conf_matrix)
+        self._last_conf_matrix = conf_matrix.detach().cpu().to(torch.int64)
+        if not self._logged_since_update:
+            fig, ax = self.conf_matrix_metric.plot(val=conf_matrix)
 
-        # Add titles and labels for clarity
-        ax.set_title(f"Confusion Matrix ({self.stage})")
-        ax.set_xlabel("Predicted")
-        ax.set_ylabel("True")
+            # Add titles and labels for clarity
+            ax.set_title(f"Confusion Matrix ({self.stage})")
+            ax.set_xlabel("Predicted")
+            ax.set_ylabel("True")
 
-        # Log plot to wandb
-        if wandb.run:
-            wandb.log({f"{self.stage}/ConfusionMatrix": wandb.Image(fig)})
+            # Log plot to wandb
+            if wandb.run:
+                wandb.log({f"{self.stage}/ConfusionMatrix": wandb.Image(fig)})
 
-        plt.close(fig)  # Close the figure to free memory
+            plt.close(fig)  # Close the figure to free memory
+            self._logged_since_update = True
 
         return {}
 
+    def get_confusion_matrix(self) -> torch.Tensor | None:
+        """Returns the integer confusion matrix counts tensor of shape ``(C, C)``.
+
+        Returns:
+            torch.Tensor | None: Raw integer confusion matrix on CPU, or ``None`` if
+                the metric is disabled or has not been evaluated.
+        """
+        if not self.enabled:
+            return None
+        if self.has_updates:
+            return self.conf_matrix_metric.compute().detach().cpu().to(torch.int64)
+        return self._last_conf_matrix
+
     def get_dataframe(self) -> pd.DataFrame | None:
         """The confusion matrix is an aggregate metric and does not produce per-sample results.
-        
+
         Returns:
-            pd.DataFrame | None: Always returns None.
+            pd.DataFrame | None: Always returns ``None``.
         """
         return None
 
@@ -140,3 +168,5 @@ class ConfusionMatrix(BaseMetric):
         """Resets the internal state of the metric."""
         self.conf_matrix_metric.reset()
         self.has_updates = False
+        self._last_conf_matrix = None
+        self._logged_since_update = False

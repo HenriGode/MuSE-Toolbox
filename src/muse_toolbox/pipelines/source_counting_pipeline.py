@@ -88,19 +88,20 @@ def _extract_max_sources(ds_cfg: DictConfig | dict[str, Any] | None) -> int | No
 
 
 def _resolve_eval_ckpt_path(cfg: DictConfig, trainer: Trainer) -> str | None:
-    """Resolves the checkpoint path used for testing and prediction.
+    """Resolves the checkpoint path used for validation, testing, and prediction.
 
     Prefers an explicit ``cfg.ckpt_path`` if configured; otherwise returns
     ``"best"`` when training ran and a ``ModelCheckpoint`` callback recorded a
-    non-empty ``best_model_path``, falling back to ``None`` for checkpointless
-    or ``fast_dev_run`` executions.
+    non-empty ``best_model_path`` (or ``cfg.resume_ckpt`` when ``train=False``),
+    falling back to ``None`` for checkpointless or ``fast_dev_run`` executions.
 
     Args:
         cfg (DictConfig): Root Hydra configuration.
         trainer (Trainer): Configured PyTorch Lightning Trainer instance.
 
     Returns:
-        str | None: Checkpoint specifier passed to ``trainer.test`` / ``trainer.predict``.
+        str | None: Checkpoint specifier passed to ``trainer.validate``,
+            ``trainer.test``, or ``trainer.predict``.
     """
     explicit_ckpt = cfg.get("ckpt_path", None)
     if explicit_ckpt:
@@ -112,6 +113,10 @@ def _resolve_eval_ckpt_path(cfg: DictConfig, trainer: Trainer) -> str | None:
         )
         if best_model_path:
             return "best"
+    else:
+        resume_ckpt = cfg.get("resume_ckpt", None)
+        if resume_ckpt:
+            return str(resume_ckpt)
     return None
 
 
@@ -330,6 +335,11 @@ def run_source_counting_pipeline(cfg: DictConfig) -> str | None:
     log.info("Instantiating Model...")
     model_cfg = cast(DictConfig, cfg.get("model"))
     model: LightningModule = cast(LightningModule, hydra.utils.instantiate(model_cfg))
+    setattr(
+        model,
+        "val_dataset_name",
+        str(dataset_cfg.get("id", getattr(datamodule, "id", "val"))),
+    )
 
     model_is_single_channel: bool | None = (
         bool(cast(Any, model).is_single_channel_system)
@@ -371,7 +381,7 @@ def run_source_counting_pipeline(cfg: DictConfig) -> str | None:
     trainer_cfg = cast(DictConfig, cfg.get("trainer"))
     trainer: Trainer = cast(Trainer, hydra.utils.instantiate(trainer_cfg, logger=logger, callbacks=callbacks))
     
-    # 6. Train and Test
+    # 6. Train, Post-Training Best-Checkpoint Validation, and Test
     if cfg.get("train", True):
         resume_ckpt = cfg.get("resume_ckpt", None)
         if resume_ckpt:
@@ -379,6 +389,29 @@ def run_source_counting_pipeline(cfg: DictConfig) -> str | None:
         else:
             log.info("Starting training...")
         trainer.fit(model, datamodule=datamodule, ckpt_path=resume_ckpt)
+
+    if cfg.get("validate", True):
+        val_ckpt_path = _resolve_eval_ckpt_path(cfg, trainer)
+        log.info(
+            "Starting post-training validation for best-checkpoint results and "
+            f"stitched frame logits (ckpt_path={val_ckpt_path or 'current_weights'})..."
+        )
+        if getattr(datamodule, "val_ds", None) is None:
+            precomp_dir = getattr(datamodule, "precomputed_dir", None)
+            val_split_ready = (
+                precomp_dir is not None
+                and (precomp_dir / "val").exists()
+                and any((precomp_dir / "val").glob("*_audio.npy"))
+                and not bool(getattr(datamodule, "reset", False))
+            )
+            if not val_split_ready:
+                datamodule.prepare_data()
+            datamodule.setup("validate")
+        _ = trainer.validate(
+            model,
+            dataloaders=datamodule.val_dataloader(),
+            ckpt_path=val_ckpt_path,
+        )
         
     if cfg.get("test", True):
         log.info("Starting testing...")

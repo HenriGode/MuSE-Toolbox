@@ -30,3 +30,8 @@ early_stopping:
 
 save_test_results:
   _target_: muse_toolbox.callbacks.SaveTestResultsCallback
+  save_val_results: True
+  save_val_predictions: True
+  save_test_predictions: True
+  predictions_dtype: "float16"
+  compress_predictions: True

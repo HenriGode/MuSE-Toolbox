@@ -4,7 +4,7 @@
 **Authors:** Henri Gode and Simon Doclo (University of Oldenburg)  
 **Primary Specification & Draft Notes:** [`documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/journal3.tex`](../documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/journal3.tex)  
 **Writing Style Guidelines:** [`documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/scientific_writing_instructions.txt`](../documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/scientific_writing_instructions.txt)  
-**Last Updated:** 2026-12-02
+**Last Updated:** 2026-12-08
 
 ---
 
@@ -27,8 +27,8 @@ Generalization to arbitrary arrays is investigated along three complementary axe
 | **Step 2** | **Literature Review & Research Gap** (with supervisor) | ✅ **Done** | Completed; occasionally revisited for specific baseline mechanics (e.g., Cornell et al., TAC, FiLM). |
 | **Step 3** | **Detailed Execution Plan & Specification** (`journal3.tex`) | 🔄 **In Progress** | Finished for Cornell baselines (Sections 2, 3, 5 complete); still open for proposed multi-channel/geometry architectures (Sections 4 & 6). |
 | **Step 4** | **Codebase Implementation & Validation** (`MuSE-Toolbox`) | 🔄 **In Progress** | Finished for Cornell 3-way baselines, AMI data pipeline, and profiling/causality diagnostics; still open for proposed multi-channel/geometry architectures. |
-| **Step 5** | **Running Experiments** (Training & Evaluation Matrix) | 🔄 **In Progress** | Started with Cornell baseline experimental runs on AMI while Steps 3 & 4 remain open for the proposed architectures. |
-| **Step 6** | **Evaluating Results & Research Story** (with supervisor) | ⏳ **Not Started** | Analyze ablations and zero-shot generalization results. |
+| **Step 5** | **Running Experiments** (Training & Evaluation Matrix) | 🔄 **In Progress** | Completed all 10 Cornell baseline runs on 8-ch circular AMI (5 non-causal `subsample=10` + 5 strictly causal `subsample=1`), synced across all 4 machines via `scripts/sync_outputs.sh`. Proposed multi-channel/geometry experiments next. |
+| **Step 6** | **Evaluating Results & Research Story** (with supervisor) | 🔄 **In Progress** | Completed Section 7.A analysis, vector PDF figures, and benchmark/diagnostic tables for the 5 non-causal Cornell baselines via `notebooks/results_visualizations/analyze_cornell_noncausal.py`. |
 | **Step 7** | **Writing Final Paper Draft & Supervisor Feedback** | ⏳ **Not Started** | Distill `journal3.tex` notes and experimental findings into final IEEE manuscript. |
 
 ### Coupled Iterative Methodology (Steps 3 & 4)
@@ -82,7 +82,7 @@ We intentionally execute **Step 3 (`journal3.tex` notes)** and **Step 4 (Code Im
 
 ## 4. Where We Are Right Now (Current State & Open Implementation Gaps)
 
-We have started **Step 5 (Running Experiments)** with the first full Cornell baseline runs on AMI, while **coupled Steps 3 & 4** remain **In Progress** (finished for the Cornell baselines, still open for our proposed multi-channel/geometry architectures).
+We have started **Step 5 (Running Experiments)** and **Step 6 (Evaluating Results & Research Story)** by completing and syncing all 10 Cornell baseline runs on 8-ch circular AMI (`J3_cornell_ami_baselines`: 5 non-causal `subsample=10` runs + 5 strictly causal `subsample=1` runs via `scripts/sync_outputs.sh`), and documenting the 5 non-causal baseline results, tables, and vector PDF figures in Section 7.A of [`journal3.tex`](../documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/journal3.tex) (reproducible via [`analyze_cornell_noncausal.py`](../notebooks/results_visualizations/analyze_cornell_noncausal.py)), while **coupled Steps 3 & 4** remain open for our proposed multi-channel/geometry architectures.
 
 ### Current Gaps Between Planned Design and Codebase
 
@@ -102,7 +102,7 @@ We have started **Step 5 (Running Experiments)** with the first full Cornell bas
      3. **Diagonal loading & eigendecomposition whitening:** `gmsc.py` and `wgmsc.py` apply `regularize(..., reg_factor=1e-6)` and `noise_whitening_robust` (eigendecomposition with floor clamping rather than Cholesky factorization), which should be aligned explicitly with Section III-B2 of `journal3.tex`.
    * *Todo (Deferred for Later):* Revisit and resolve the `whiteidx_rev` double-subtraction, startup padding (`start_rev`), and regularization/whitening specification in `wgmsc.py` and `journal3.tex`. (Note: Polar `PureSTFTFeatureExtractor` and `PSC_Feature_Extractor` with unified block-concatenated layout are now implemented.)
 5. **Evaluation, Multi-Array Handling & Causality Details:**
-   * *Sequential Chunk Burn-In & Stitched Evaluation:* Discard the warmup overlap (`burnin_frames = max(0, emitted_end_frame - start_frame)`) in causal mode (`causal_burnin`) or average overlapping logits (`overlap_avg`) in non-causal mode, retain trailing valid STFT frames, and compute stitched continuous `val/loss`, `test/loss`, `AveragePrecision`, full-recording `TolerantEventF1`, and transition-stratified `DetectionDelay`.
+   * *Sequential Chunk Burn-In & Stitched Evaluation:* Discard the warmup overlap (`burnin_frames = max(0, emitted_end_frame - start_frame)`) in causal mode (`causal_burnin`) or average overlapping logits (`overlap_avg`) in non-causal mode, retain trailing valid STFT frames, persist stitched best-checkpoint `val`/`test` unnormalized `float16` frame logits + aligned targets (`val/predictions/val_frame_outputs.npz`, `test/predictions/test_frame_outputs.npz`), and compute `val/loss`, `test/loss`, `AveragePrecision`, `ConfusionMatrix`, and dual-mode full-recording `TolerantEventF1` (both direction-matched `act`/`deact` pools and strict exact-step `a->b == a->b` matching, always interpreting Detection Delay jointly with event precision and `FP/GT` chattering ratio).
    * *AMI Independent Per-Array Evaluation vs. Multi-Array Fusion [`E29` — Deferred Toggle]:* By design, **independent per-array evaluation** (scoring each physical array recording as an individual single-array trial) is the default operational mode, isolating single-array performance. Optional multi-array probability-level averaging across simultaneous arrays in the same AMI room (`eval_array_fusion: bool = False`, cf. Cornell et al. 2022 Table 12) is deferred as a future evaluation toggle if needed for exact multi-array baseline reproduction.
    * *Strict Causality Verification:* Ensure STFT framing, causal past-context frame concatenation (`chunk_size`), causal temporal subsampling/zero-order-hold upsampling (`subsample > 1`), and causal self-attention masking strictly prevent future look-ahead across the entire pipeline.
 

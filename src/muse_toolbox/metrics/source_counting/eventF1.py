@@ -12,15 +12,420 @@ from muse_toolbox.utils import STFTtransform
 log = logging.getLogger(__name__)
 
 
+def _match_event_lists_optimal(
+    recording_id: str,
+    event_type: str,
+    pred_events: list[dict[str, Any]],
+    true_events: list[dict[str, Any]],
+    past_tolerance: int,
+    future_tolerance: int,
+    frame_shift: float,
+) -> tuple[int, int, int, list[float], list[dict[str, Any]]]:
+    """Solves minimum-distance 1D bipartite matching within asymmetric frame bounds.
+
+    Args:
+        recording_id (str): Identifier of the continuous recording.
+        event_type (str): Event category (``"act"`` or ``"deact"``).
+        pred_events (list[dict[str, Any]]): Extracted predicted elementary events.
+        true_events (list[dict[str, Any]]): Extracted ground-truth elementary events.
+        past_tolerance (int): Maximum allowed frames before ground truth.
+        future_tolerance (int): Maximum allowed frames at or after ground truth.
+        frame_shift (float): Frame shift duration in seconds.
+
+    Returns:
+        tuple[int, int, int, list[float], list[dict[str, Any]]]:
+            ``(tp, fp, fn, matched_delays_s, event_rows)``.
+    """
+    event_rows: list[dict[str, Any]] = []
+    delays_s: list[float] = []
+
+    n_pred = len(pred_events)
+    n_true = len(true_events)
+    matched_pred: set[int] = set()
+    matched_true: set[int] = set()
+
+    if n_pred > 0 and n_true > 0:
+        forbidden_cost = 1e9
+        p_frames = np.fromiter(
+            (int(pe["frame"]) for pe in pred_events), dtype=np.int64, count=n_pred
+        )
+        t_frames = np.fromiter(
+            (int(te["frame"]) for te in true_events), dtype=np.int64, count=n_true
+        )
+        p_ks = np.fromiter(
+            (int(pe["k_from"]) for pe in pred_events), dtype=np.int64, count=n_pred
+        )
+        t_ks = np.fromiter(
+            (int(te["k_from"]) for te in true_events), dtype=np.int64, count=n_true
+        )
+        delta = p_frames[:, None] - t_frames[None, :]
+        valid = (delta >= -past_tolerance) & (delta <= future_tolerance)
+        cost = np.where(
+            valid,
+            np.abs(delta).astype(np.float64)
+            + 1e-4 * np.abs(p_ks[:, None] - t_ks[None, :]).astype(np.float64),
+            forbidden_cost,
+        )
+
+        row_ind, col_ind = linear_sum_assignment(cost)
+        for r, c in zip(row_ind.tolist(), col_ind.tolist()):
+            pe = pred_events[r]
+            te = true_events[c]
+            delta_frames = int(pe["frame"]) - int(te["frame"])
+            if -past_tolerance <= delta_frames <= future_tolerance:
+                matched_pred.add(r)
+                matched_true.add(c)
+                t_frame = int(te["frame"])
+                p_frame = int(pe["frame"])
+                t_time = t_frame * frame_shift
+                p_time = p_frame * frame_shift
+                delay = p_time - t_time
+                delays_s.append(delay)
+                row_entry: dict[str, Any] = {
+                    "recording_id": recording_id,
+                    "event_type": event_type,
+                    "status": "TP",
+                    "true_frame": t_frame,
+                    "pred_frame": p_frame,
+                    "true_time_s": t_time,
+                    "pred_time_s": p_time,
+                    "delay_s": delay,
+                    "true_step": te["step"],
+                    "true_raw_jump": te["raw_jump"],
+                    "pred_step": pe["step"],
+                    "pred_raw_jump": pe["raw_jump"],
+                }
+                if "num_mics" in te or "num_mics" in pe:
+                    row_entry["num_mics"] = te.get("num_mics", pe.get("num_mics"))
+                if "dataset" in te or "dataset" in pe:
+                    row_entry["dataset"] = te.get("dataset", pe.get("dataset"))
+                event_rows.append(row_entry)
+
+    for j, te in enumerate(true_events):
+        if j not in matched_true:
+            t_frame = int(te["frame"])
+            row_entry = {
+                "recording_id": recording_id,
+                "event_type": event_type,
+                "status": "FN",
+                "true_frame": t_frame,
+                "pred_frame": None,
+                "true_time_s": t_frame * frame_shift,
+                "pred_time_s": np.nan,
+                "delay_s": np.nan,
+                "true_step": te["step"],
+                "true_raw_jump": te["raw_jump"],
+                "pred_step": None,
+                "pred_raw_jump": None,
+            }
+            if "num_mics" in te:
+                row_entry["num_mics"] = te["num_mics"]
+            if "dataset" in te:
+                row_entry["dataset"] = te["dataset"]
+            event_rows.append(row_entry)
+
+    for i, pe in enumerate(pred_events):
+        if i not in matched_pred:
+            p_frame = int(pe["frame"])
+            row_entry = {
+                "recording_id": recording_id,
+                "event_type": event_type,
+                "status": "FP",
+                "true_frame": None,
+                "pred_frame": p_frame,
+                "true_time_s": np.nan,
+                "pred_time_s": p_frame * frame_shift,
+                "delay_s": np.nan,
+                "true_step": None,
+                "true_raw_jump": None,
+                "pred_step": pe["step"],
+                "pred_raw_jump": pe["raw_jump"],
+            }
+            if "num_mics" in pe:
+                row_entry["num_mics"] = pe["num_mics"]
+            if "dataset" in pe:
+                row_entry["dataset"] = pe["dataset"]
+            event_rows.append(row_entry)
+
+    tp = len(matched_pred)
+    fp = n_pred - tp
+    fn = n_true - tp
+    return tp, fp, fn, delays_s, event_rows
+
+
+def _summarize_abs_delay_std(delays: list[float]) -> torch.Tensor:
+    """Computes population standard deviation of absolute detection delay in seconds.
+
+    Args:
+        delays (list[float]): Signed detection delays ``pred_time_s - true_time_s``.
+
+    Returns:
+        torch.Tensor: Scalar float32 standard deviation of ``|delay|`` across events.
+    """
+    if not delays:
+        return torch.tensor(0.0, dtype=torch.float32)
+    arr = torch.tensor(delays, dtype=torch.float32).abs()
+    return arr.std(unbiased=False)
+
+
+def _summarize_delay_list(
+    delays: list[float],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Computes mean, median, IQR, and mean-absolute detection delay in seconds.
+
+    Args:
+        delays (list[float]): Signed detection delays ``pred_time_s - true_time_s``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: Scalar float32
+            tensors ``(mean, median, iqr, abs_mean)``.
+    """
+    if not delays:
+        zero = torch.tensor(0.0, dtype=torch.float32)
+        return zero, zero, zero, zero
+    arr = torch.tensor(delays, dtype=torch.float32)
+    mean_val = arr.mean()
+    median_val = arr.median()
+    q75 = torch.quantile(arr, 0.75)
+    q25 = torch.quantile(arr, 0.25)
+    iqr_val = q75 - q25
+    abs_mean_val = arr.abs().mean()
+    return mean_val, median_val, iqr_val, abs_mean_val
+
+
+def _build_event_summary_tensors(
+    tp_act: int,
+    fp_act: int,
+    fn_act: int,
+    tp_deact: int,
+    fp_deact: int,
+    fn_deact: int,
+    delays_act: list[float],
+    delays_deact: list[float],
+    suffix_prefix: str = "",
+) -> dict[str, torch.Tensor]:
+    """Builds precision, recall, F1, and delay scalar tensors for one matching mode.
+
+    Args:
+        tp_act (int): Activation true positives.
+        fp_act (int): Activation false positives.
+        fn_act (int): Activation false negatives.
+        tp_deact (int): Deactivation true positives.
+        fp_deact (int): Deactivation false positives.
+        fn_deact (int): Deactivation false negatives.
+        delays_act (list[float]): Matched activation signed delays in seconds.
+        delays_deact (list[float]): Matched deactivation signed delays in seconds.
+        suffix_prefix (str, optional): Sub-key prefix before ``act`` / ``deact`` /
+            ``overall`` (e.g., ``""`` or ``"exact_"``). Defaults to ``""``.
+
+    Returns:
+        dict[str, torch.Tensor]: Dictionary of scalar float32 metric tensors.
+    """
+    results: dict[str, torch.Tensor] = {}
+    for name, tp_i, fp_i, fn_i in (
+        ("act", tp_act, fp_act, fn_act),
+        ("deact", tp_deact, fp_deact, fn_deact),
+        (
+            "overall",
+            tp_act + tp_deact,
+            fp_act + fp_deact,
+            fn_act + fn_deact,
+        ),
+    ):
+        tp_t = torch.tensor(float(tp_i), dtype=torch.float32)
+        fp_t = torch.tensor(float(fp_i), dtype=torch.float32)
+        fn_t = torch.tensor(float(fn_i), dtype=torch.float32)
+        prec = tp_t / (tp_t + fp_t + 1e-6)
+        rec = tp_t / (tp_t + fn_t + 1e-6)
+        f1 = 2.0 * (prec * rec) / (prec + rec + 1e-6)
+        tag = f"{suffix_prefix}{name}"
+        results[f"precision_{tag}"] = prec
+        results[f"recall_{tag}"] = rec
+        results[f"F1score_{tag}"] = f1
+
+    for name, d_list in (
+        ("act", delays_act),
+        ("deact", delays_deact),
+        ("overall", delays_act + delays_deact),
+    ):
+        d_mean, d_med, d_iqr, d_abs = _summarize_delay_list(d_list)
+        tag = f"{suffix_prefix}{name}"
+        results[f"delay_mean_{tag}"] = d_mean
+        results[f"delay_median_{tag}"] = d_med
+        results[f"delay_iqr_{tag}"] = d_iqr
+        results[f"delay_abs_mean_{tag}"] = d_abs
+        results[f"delay_abs_std_{tag}"] = _summarize_abs_delay_std(d_list)
+
+    return results
+
+
+def _group_events_by_step(events: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Groups elementary event dictionaries by their exact unit transition string."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for ev in events:
+        grouped.setdefault(str(ev["step"]), []).append(ev)
+    return grouped
+
+
+def recompute_exact_events_from_relative_df(
+    events_df: pd.DataFrame,
+    past_tolerance_frames: int,
+    future_tolerance_frames: int,
+    frame_shift_s: float = 0.01,
+) -> tuple[dict[str, float], pd.DataFrame]:
+    """Re-matches an existing direction-matched events DataFrame under exact-step rules.
+
+    Because relative ``act``/``deact`` bipartite matching is a 1-to-1 pairing on ``TP``
+    rows, ``TP + FN`` reconstructs the exact multiset of ground-truth elementary steps
+    and ``TP + FP`` reconstructs the exact multiset of predicted elementary steps for
+    each recording without re-running model inference.
+
+    Args:
+        events_df (pd.DataFrame): DataFrame produced by ``get_events_dataframe()`` or
+            loaded from ``test_events.csv`` / ``val_events.csv``.
+        past_tolerance_frames (int): Allowed frames before true event (e.g., ``0``
+            for causal evaluation or ``100`` for symmetric ``1.0 s`` non-causal).
+        future_tolerance_frames (int): Allowed frames at or after true event.
+        frame_shift_s (float, optional): Frame shift in seconds. Defaults to ``0.01``.
+
+    Returns:
+        tuple[dict[str, float], pd.DataFrame]: Tuple of ``(exact_scalar_metrics, exact_events_df)``.
+    """
+    if events_df.empty:
+        empty_metrics = {
+            k: float(v.item())
+            for k, v in _build_event_summary_tensors(
+                0, 0, 0, 0, 0, 0, [], [], suffix_prefix="exact_"
+            ).items()
+        }
+        return empty_metrics, pd.DataFrame()
+
+    has_dataset_col = "dataset" in events_df.columns
+    has_num_mics_col = "num_mics" in events_df.columns
+
+    tp_act = fp_act = fn_act = 0
+    tp_deact = fp_deact = fn_deact = 0
+    delays_act: list[float] = []
+    delays_deact: list[float] = []
+    all_exact_rows: list[dict[str, Any]] = []
+
+    group_cols = ["dataset", "recording_id"] if has_dataset_col else ["recording_id"]
+    for group_key, rec_df in events_df.groupby(group_cols, sort=False):
+        if has_dataset_col:
+            ds_name, rec_id = str(group_key[0]), str(group_key[1])
+        else:
+            ds_name, rec_id = None, str(group_key)
+
+        nm_val: int | None = None
+        if has_num_mics_col:
+            valid_nm = rec_df["num_mics"].dropna()
+            if not valid_nm.empty:
+                nm_val = int(valid_nm.iloc[0])
+
+        for ev_type in ("act", "deact"):
+            sub_df = rec_df[rec_df["event_type"] == ev_type]
+            if sub_df.empty:
+                continue
+
+            t_rows = sub_df[sub_df["status"].isin(["TP", "FN"])]
+            p_rows = sub_df[sub_df["status"].isin(["TP", "FP"])]
+
+            t_by_step: dict[str, list[dict[str, Any]]] = {}
+            for fr, st, rj in zip(
+                t_rows["true_frame"].tolist(),
+                t_rows["true_step"].tolist(),
+                t_rows["true_raw_jump"].tolist(),
+            ):
+                if pd.isna(fr) or pd.isna(st):
+                    continue
+                step_str = str(st)
+                ev: dict[str, Any] = {
+                    "frame": int(round(float(fr))),
+                    "k_from": int(step_str.split("->", 1)[0]),
+                    "step": step_str,
+                    "raw_jump": str(rj) if not pd.isna(rj) else step_str,
+                }
+                if nm_val is not None or has_num_mics_col:
+                    ev["num_mics"] = nm_val
+                if ds_name is not None:
+                    ev["dataset"] = ds_name
+                t_by_step.setdefault(step_str, []).append(ev)
+
+            p_by_step: dict[str, list[dict[str, Any]]] = {}
+            for fr, st, rj in zip(
+                p_rows["pred_frame"].tolist(),
+                p_rows["pred_step"].tolist(),
+                p_rows["pred_raw_jump"].tolist(),
+            ):
+                if pd.isna(fr) or pd.isna(st):
+                    continue
+                step_str = str(st)
+                ev = {
+                    "frame": int(round(float(fr))),
+                    "k_from": int(step_str.split("->", 1)[0]),
+                    "step": step_str,
+                    "raw_jump": str(rj) if not pd.isna(rj) else step_str,
+                }
+                if nm_val is not None or has_num_mics_col:
+                    ev["num_mics"] = nm_val
+                if ds_name is not None:
+                    ev["dataset"] = ds_name
+                p_by_step.setdefault(step_str, []).append(ev)
+
+            for step_str in sorted(set(t_by_step.keys()) | set(p_by_step.keys())):
+                t_list = sorted(t_by_step.get(step_str, []), key=lambda x: x["frame"])
+                p_list = sorted(p_by_step.get(step_str, []), key=lambda x: x["frame"])
+                m_tp, m_fp, m_fn, m_del, m_rows = _match_event_lists_optimal(
+                    recording_id=rec_id,
+                    event_type=ev_type,
+                    pred_events=p_list,
+                    true_events=t_list,
+                    past_tolerance=past_tolerance_frames,
+                    future_tolerance=future_tolerance_frames,
+                    frame_shift=frame_shift_s,
+                )
+                if ev_type == "act":
+                    tp_act += m_tp
+                    fp_act += m_fp
+                    fn_act += m_fn
+                    delays_act.extend(m_del)
+                else:
+                    tp_deact += m_tp
+                    fp_deact += m_fp
+                    fn_deact += m_fn
+                    delays_deact.extend(m_del)
+                all_exact_rows.extend(m_rows)
+
+    summary_tensors = _build_event_summary_tensors(
+        tp_act,
+        fp_act,
+        fn_act,
+        tp_deact,
+        fp_deact,
+        fn_deact,
+        delays_act,
+        delays_deact,
+        suffix_prefix="exact_",
+    )
+    summary_floats = {k: float(v.item()) for k, v in summary_tensors.items()}
+    exact_df = pd.DataFrame(all_exact_rows) if all_exact_rows else pd.DataFrame()
+    if not exact_df.empty and has_dataset_col and "dataset" in exact_df.columns:
+        cols = ["dataset"] + [c for c in exact_df.columns if c != "dataset"]
+        exact_df = exact_df[cols]
+    return summary_floats, exact_df
+
+
 class TolerantEventF1(BaseMetric):
     """Full-recording Tolerant Event-Based F1 and Detection Delay metric.
 
     Accumulates stitched frame sequences per ``recording_id``, extracts
     multiplicity-aware elementary source activation and deactivation transitions,
     solves optimal 1D minimum-distance bipartite matching within
-    ``tolerance_time``, computes precision/recall/F1 alongside detection delay
-    statistics, and exposes transition-stratified per-event records via
-    ``get_events_dataframe()``.
+    ``tolerance_time`` under both:
+      1. **Direction-matched pools** (``act`` vs. ``deact``, capturing speaker
+         entries/exits even under a baseline count offset), and
+      2. **Exact-step matching** (strictly ``a->b`` against ground-truth ``a->b``),
+    and exposes both per-event DataFrames alongside stratified detection delays.
     """
 
     is_differentiable = False
@@ -36,6 +441,7 @@ class TolerantEventF1(BaseMetric):
         future_tolerance_time: float | None = None,
         causal_mode: bool | str = "auto",
         estimator_causal: bool = False,
+        compute_exact_step_metrics: bool = True,
         *args: Any,
         **kwargs: Any,
     ) -> None:
@@ -64,6 +470,10 @@ class TolerantEventF1(BaseMetric):
             estimator_causal (bool, optional): Underlying estimator causality flag
                 forwarded by ``OSCmodule`` when ``causal_mode="auto"``. Defaults to
                 ``False``.
+            compute_exact_step_metrics (bool, optional): If ``True``, also computes
+                exact transition-label (``a->b == a->b``) Precision, Recall, F1, Delay,
+                and exact per-event logs alongside direction-matched ``act``/``deact``
+                metrics. Defaults to ``True``.
             *args (Any): Variable length arguments passed to ``BaseMetric``.
             **kwargs (Any): Arbitrary keyword arguments passed to ``BaseMetric``.
 
@@ -94,6 +504,7 @@ class TolerantEventF1(BaseMetric):
 
         self.causal_mode = causal_mode
         self.transform = transform
+        self.compute_exact_step_metrics = bool(compute_exact_step_metrics)
         self.future_tolerance_time = (
             float(future_tolerance_time)
             if future_tolerance_time is not None
@@ -129,6 +540,7 @@ class TolerantEventF1(BaseMetric):
         self._cache_dirty: bool = True
         self._cached_results: dict[str, torch.Tensor] | None = None
         self._cached_events_df: pd.DataFrame | None = None
+        self._cached_exact_events_df: pd.DataFrame | None = None
 
     @staticmethod
     def _extract_elementary_events(
@@ -192,141 +604,23 @@ class TolerantEventF1(BaseMetric):
         pred_events: list[dict[str, Any]],
         true_events: list[dict[str, Any]],
     ) -> tuple[int, int, int, list[float], list[dict[str, Any]]]:
-        """Solves minimum-distance 1D bipartite matching within ``self.tolerance``.
-
-        Args:
-            recording_id (str): Identifier of the continuous recording.
-            event_type (str): Event category (``"act"`` or ``"deact"``).
-            pred_events (list[dict[str, Any]]): Extracted predicted events.
-            true_events (list[dict[str, Any]]): Extracted ground-truth events.
-
-        Returns:
-            tuple[int, int, int, list[float], list[dict[str, Any]]]:
-                ``(tp, fp, fn, matched_delays_s, event_rows)``.
-        """
-        event_rows: list[dict[str, Any]] = []
-        delays_s: list[float] = []
-
-        n_pred = len(pred_events)
-        n_true = len(true_events)
-        matched_pred: set[int] = set()
-        matched_true: set[int] = set()
-
-        if n_pred > 0 and n_true > 0:
-            forbidden_cost = 1e9
-            cost = np.full((n_pred, n_true), forbidden_cost, dtype=np.float64)
-            for i, pe in enumerate(pred_events):
-                p_frame = int(pe["frame"])
-                p_k = int(pe["k_from"])
-                for j, te in enumerate(true_events):
-                    t_frame = int(te["frame"])
-                    delta_frames = p_frame - t_frame
-                    if -self.past_tolerance <= delta_frames <= self.future_tolerance:
-                        t_k = int(te["k_from"])
-                        cost[i, j] = float(abs(delta_frames)) + 1e-4 * float(
-                            abs(p_k - t_k)
-                        )
-
-            row_ind, col_ind = linear_sum_assignment(cost)
-            for r, c in zip(row_ind.tolist(), col_ind.tolist()):
-                pe = pred_events[r]
-                te = true_events[c]
-                delta_frames = int(pe["frame"]) - int(te["frame"])
-                if -self.past_tolerance <= delta_frames <= self.future_tolerance:
-                    matched_pred.add(r)
-                    matched_true.add(c)
-                    t_frame = int(te["frame"])
-                    p_frame = int(pe["frame"])
-                    t_time = t_frame * self.frame_shift
-                    p_time = p_frame * self.frame_shift
-                    delay = p_time - t_time
-                    delays_s.append(delay)
-                    event_rows.append(
-                        {
-                            "recording_id": recording_id,
-                            "event_type": event_type,
-                            "status": "TP",
-                            "true_frame": t_frame,
-                            "pred_frame": p_frame,
-                            "true_time_s": t_time,
-                            "pred_time_s": p_time,
-                            "delay_s": delay,
-                            "true_step": te["step"],
-                            "true_raw_jump": te["raw_jump"],
-                            "pred_step": pe["step"],
-                            "pred_raw_jump": pe["raw_jump"],
-                        }
-                    )
-
-        for j, te in enumerate(true_events):
-            if j not in matched_true:
-                t_frame = int(te["frame"])
-                event_rows.append(
-                    {
-                        "recording_id": recording_id,
-                        "event_type": event_type,
-                        "status": "FN",
-                        "true_frame": t_frame,
-                        "pred_frame": None,
-                        "true_time_s": t_frame * self.frame_shift,
-                        "pred_time_s": np.nan,
-                        "delay_s": np.nan,
-                        "true_step": te["step"],
-                        "true_raw_jump": te["raw_jump"],
-                        "pred_step": None,
-                        "pred_raw_jump": None,
-                    }
-                )
-
-        for i, pe in enumerate(pred_events):
-            if i not in matched_pred:
-                p_frame = int(pe["frame"])
-                event_rows.append(
-                    {
-                        "recording_id": recording_id,
-                        "event_type": event_type,
-                        "status": "FP",
-                        "true_frame": None,
-                        "pred_frame": p_frame,
-                        "true_time_s": np.nan,
-                        "pred_time_s": p_frame * self.frame_shift,
-                        "delay_s": np.nan,
-                        "true_step": None,
-                        "true_raw_jump": None,
-                        "pred_step": pe["step"],
-                        "pred_raw_jump": pe["raw_jump"],
-                    }
-                )
-
-        tp = len(matched_pred)
-        fp = n_pred - tp
-        fn = n_true - tp
-        return tp, fp, fn, delays_s, event_rows
+        """Solves minimum-distance 1D bipartite matching within configured frame bounds."""
+        return _match_event_lists_optimal(
+            recording_id=recording_id,
+            event_type=event_type,
+            pred_events=pred_events,
+            true_events=true_events,
+            past_tolerance=self.past_tolerance,
+            future_tolerance=self.future_tolerance,
+            frame_shift=self.frame_shift,
+        )
 
     @staticmethod
     def _summarize_delays(
         delays: list[float],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Computes mean, median, IQR, and mean-absolute detection delay in seconds.
-
-        Args:
-            delays (list[float]): Signed detection delays ``pred_time_s - true_time_s``.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: Scalar float32
-                tensors ``(mean, median, iqr, abs_mean)``.
-        """
-        if not delays:
-            zero = torch.tensor(0.0, dtype=torch.float32)
-            return zero, zero, zero, zero
-        arr = torch.tensor(delays, dtype=torch.float32)
-        mean_val = arr.mean()
-        median_val = arr.median()
-        q75 = torch.quantile(arr, 0.75)
-        q25 = torch.quantile(arr, 0.25)
-        iqr_val = q75 - q25
-        abs_mean_val = arr.abs().mean()
-        return mean_val, median_val, iqr_val, abs_mean_val
+        """Computes mean, median, IQR, and mean-absolute detection delay in seconds."""
+        return _summarize_delay_list(delays)
 
     def update(
         self,
@@ -403,13 +697,19 @@ class TolerantEventF1(BaseMetric):
 
     def _compute_for_recording_ids(
         self, recording_ids: list[str]
-    ) -> tuple[dict[str, torch.Tensor], list[dict[str, Any]]]:
-        """Computes aggregated F1, Delay, and per-event rows for a list of recordings."""
+    ) -> tuple[dict[str, torch.Tensor], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Computes direction-matched and optional exact-step F1, Delay, and event rows."""
         tp_act = fp_act = fn_act = 0
         tp_deact = fp_deact = fn_deact = 0
         delays_act: list[float] = []
         delays_deact: list[float] = []
         all_rows: list[dict[str, Any]] = []
+
+        ex_tp_act = ex_fp_act = ex_fn_act = 0
+        ex_tp_deact = ex_fp_deact = ex_fn_deact = 0
+        ex_delays_act: list[float] = []
+        ex_delays_deact: list[float] = []
+        all_exact_rows: list[dict[str, Any]] = []
 
         for rec_id in recording_ids:
             full_pred = torch.cat(self._recording_preds[rec_id], dim=0)
@@ -441,48 +741,86 @@ class TolerantEventF1(BaseMetric):
             all_rows.extend(a_rows)
             all_rows.extend(d_rows)
 
-        results: dict[str, torch.Tensor] = {}
-        for name, tp_i, fp_i, fn_i in (
-            ("act", tp_act, fp_act, fn_act),
-            ("deact", tp_deact, fp_deact, fn_deact),
-            (
-                "overall",
-                tp_act + tp_deact,
-                fp_act + fp_deact,
-                fn_act + fn_deact,
-            ),
-        ):
-            tp_t = torch.tensor(float(tp_i), dtype=torch.float32)
-            fp_t = torch.tensor(float(fp_i), dtype=torch.float32)
-            fn_t = torch.tensor(float(fn_i), dtype=torch.float32)
-            prec = tp_t / (tp_t + fp_t + 1e-6)
-            rec = tp_t / (tp_t + fn_t + 1e-6)
-            f1 = 2.0 * (prec * rec) / (prec + rec + 1e-6)
-            results[f"precision_{name}"] = prec
-            results[f"recall_{name}"] = rec
-            results[f"F1score_{name}"] = f1
+            if self.compute_exact_step_metrics:
+                p_act_steps = _group_events_by_step(pred_acts)
+                t_act_steps = _group_events_by_step(true_acts)
+                for step_lbl in sorted(set(p_act_steps.keys()) | set(t_act_steps.keys())):
+                    s_tp, s_fp, s_fn, s_del, s_rows = self._match_events_optimal(
+                        rec_id,
+                        "act",
+                        p_act_steps.get(step_lbl, []),
+                        t_act_steps.get(step_lbl, []),
+                    )
+                    for row in s_rows:
+                        row["num_mics"] = nm
+                    ex_tp_act += s_tp
+                    ex_fp_act += s_fp
+                    ex_fn_act += s_fn
+                    ex_delays_act.extend(s_del)
+                    all_exact_rows.extend(s_rows)
 
-        for name, d_list in (
-            ("act", delays_act),
-            ("deact", delays_deact),
-            ("overall", delays_act + delays_deact),
-        ):
-            d_mean, d_med, d_iqr, d_abs = self._summarize_delays(d_list)
-            results[f"delay_mean_{name}"] = d_mean
-            results[f"delay_median_{name}"] = d_med
-            results[f"delay_iqr_{name}"] = d_iqr
-            results[f"delay_abs_mean_{name}"] = d_abs
+                p_deact_steps = _group_events_by_step(pred_deacts)
+                t_deact_steps = _group_events_by_step(true_deacts)
+                for step_lbl in sorted(
+                    set(p_deact_steps.keys()) | set(t_deact_steps.keys())
+                ):
+                    s_tp, s_fp, s_fn, s_del, s_rows = self._match_events_optimal(
+                        rec_id,
+                        "deact",
+                        p_deact_steps.get(step_lbl, []),
+                        t_deact_steps.get(step_lbl, []),
+                    )
+                    for row in s_rows:
+                        row["num_mics"] = nm
+                    ex_tp_deact += s_tp
+                    ex_fp_deact += s_fp
+                    ex_fn_deact += s_fn
+                    ex_delays_deact.extend(s_del)
+                    all_exact_rows.extend(s_rows)
 
-        return results, all_rows
+        results = _build_event_summary_tensors(
+            tp_act,
+            fp_act,
+            fn_act,
+            tp_deact,
+            fp_deact,
+            fn_deact,
+            delays_act,
+            delays_deact,
+            suffix_prefix="",
+        )
+        if self.compute_exact_step_metrics:
+            results.update(
+                _build_event_summary_tensors(
+                    ex_tp_act,
+                    ex_fp_act,
+                    ex_fn_act,
+                    ex_tp_deact,
+                    ex_fp_deact,
+                    ex_fn_deact,
+                    ex_delays_act,
+                    ex_delays_deact,
+                    suffix_prefix="exact_",
+                )
+            )
+
+        return results, all_rows, all_exact_rows
 
     def _evaluate_all(self) -> None:
-        """Concatenates recordings and computes idempotent F1, Delay, and event table."""
+        """Concatenates recordings and computes idempotent F1, Delay, and event tables."""
         if not self._cache_dirty and self._cached_results is not None:
             return
 
-        results, all_rows = self._compute_for_recording_ids(self._recording_order)
+        results, all_rows, all_exact_rows = self._compute_for_recording_ids(
+            self._recording_order
+        )
         self._cached_results = results
         self._cached_events_df = pd.DataFrame(all_rows) if all_rows else None
+        self._cached_exact_events_df = (
+            pd.DataFrame(all_exact_rows)
+            if (self.compute_exact_step_metrics and all_exact_rows)
+            else None
+        )
         self._cache_dirty = False
 
     def compute_by_num_mics(self) -> dict[int, dict[str, float]]:
@@ -500,7 +838,7 @@ class TolerantEventF1(BaseMetric):
 
         out: dict[int, dict[str, float]] = {}
         for nm in sorted(grouped.keys()):
-            res, _ = self._compute_for_recording_ids(grouped[nm])
+            res, _, _ = self._compute_for_recording_ids(grouped[nm])
             out[nm] = {k: float(v.item()) for k, v in res.items()}
         return out
 
@@ -508,7 +846,8 @@ class TolerantEventF1(BaseMetric):
         """Computes aggregated precision, recall, F1, and detection delay metrics.
 
         Returns:
-            dict[str, torch.Tensor]: Event F1 and delay summary scalar tensors.
+            dict[str, torch.Tensor]: Direction-matched and optional exact-step Event F1
+                and delay summary scalar tensors.
         """
         self._evaluate_all()
         assert self._cached_results is not None
@@ -518,7 +857,7 @@ class TolerantEventF1(BaseMetric):
         """Returns ``None`` so chunk-level ``test_metrics.csv`` aligns with frame metrics.
 
         Per-event and transition-stratified delay records are exposed separately via
-        ``get_events_dataframe()``.
+        ``get_events_dataframe()`` and ``get_exact_events_dataframe()``.
 
         Returns:
             pd.DataFrame | None: Always ``None``.
@@ -526,7 +865,7 @@ class TolerantEventF1(BaseMetric):
         return None
 
     def get_events_dataframe(self) -> pd.DataFrame | None:
-        """Returns the transition-stratified per-event log and detection delays.
+        """Returns the direction-matched per-event log and detection delays.
 
         Returns:
             pd.DataFrame | None: DataFrame with columns ``recording_id``, ``event_type``,
@@ -539,6 +878,20 @@ class TolerantEventF1(BaseMetric):
             return None
         return self._cached_events_df.copy()
 
+    def get_exact_events_dataframe(self) -> pd.DataFrame | None:
+        """Returns the exact-step (``a->b == a->b``) per-event log and detection delays.
+
+        Returns:
+            pd.DataFrame | None: Exact-step matched events DataFrame, or ``None`` if
+                disabled or no events occurred.
+        """
+        self._evaluate_all()
+        if not self.compute_exact_step_metrics:
+            return None
+        if self._cached_exact_events_df is None or self._cached_exact_events_df.empty:
+            return None
+        return self._cached_exact_events_df.copy()
+
     def reset(self) -> None:
         """Resets accumulated recording buffers and cached event evaluations."""
         super().reset()
@@ -549,3 +902,4 @@ class TolerantEventF1(BaseMetric):
         self._cache_dirty = True
         self._cached_results = None
         self._cached_events_df = None
+        self._cached_exact_events_df = None

@@ -77,6 +77,9 @@ class BaseLitModel(pl.LightningModule):
         self.test_dataset_names: list[str] = []
         self.test_dataset_max_sources: dict[str, int | None] = {}
         self.test_metric_collections: dict[str, MetricCollection] = {}
+        self.val_dataset_name: str = "val"
+        self._active_frame_output_sink: Any | None = None
+        self._eval_loss_acc: dict[str, list[float]] = {}
 
     def _build_metric_collection(
         self,
@@ -483,6 +486,16 @@ class BaseLitModel(pl.LightningModule):
             cat_targets = cat_targets.clamp(min=0, max=cat_preds.shape[-1] - 1)
 
         loss_val = self.criterion.compute_loss(cat_preds, cat_targets)
+        loss_scalar = float(loss_val.detach().cpu().item())
+        acc_stage = self._eval_loss_acc.setdefault(step_type, [0.0, 0.0])
+        acc_stage[0] += loss_scalar * float(num_frames)
+        acc_stage[1] += float(num_frames)
+        if step_type == "test":
+            ds_key = f"test/{self.get_test_dataset_name(dataloader_idx)}"
+            acc_ds = self._eval_loss_acc.setdefault(ds_key, [0.0, 0.0])
+            acc_ds[0] += loss_scalar * float(num_frames)
+            acc_ds[1] += float(num_frames)
+
         if step_type == "test" and len(self.test_dataset_names) > 1:
             ds_name = self.get_test_dataset_name(dataloader_idx)
             log_payload = {f"test/{ds_name}/loss": loss_val}
@@ -603,11 +616,72 @@ class BaseLitModel(pl.LightningModule):
             "overall_macro": overall_macro,
         }
 
+    def get_stitched_eval_loss(self, key: str = "val") -> float | None:
+        """Returns frame-weighted stitched evaluation loss for ``key`` if accumulated.
+
+        Args:
+            key (str, optional): Accumulator key (``"val"``, ``"test"``, or
+                ``"test/<dataset_name>"``). Defaults to ``"val"``.
+
+        Returns:
+            float | None: Frame-weighted mean loss, or ``None`` if no frames were logged.
+        """
+        acc = self._eval_loss_acc.get(key)
+        if acc is None or acc[1] <= 0.0:
+            return None
+        return float(acc[0] / acc[1])
+
+    def reset_stitched_eval_loss(self, prefix: str) -> None:
+        """Clears frame-weighted evaluation loss accumulators matching ``prefix``.
+
+        Args:
+            prefix (str): Stage prefix (``"val"`` or ``"test"``).
+        """
+        keys_to_drop = [
+            k for k in self._eval_loss_acc if k == prefix or k.startswith(f"{prefix}/")
+        ]
+        for k in keys_to_drop:
+            self._eval_loss_acc.pop(k, None)
+
+    def _record_prepared_eval_outputs(
+        self,
+        step_type: str,
+        dataloader_idx: int,
+        prepared: tuple[list[torch.Tensor], list[torch.Tensor], dict[str, Any]],
+    ) -> None:
+        """Forwards stitched evaluation outputs to an active frame-output sink if attached.
+
+        During ``trainer.fit()`` epochs ``self._active_frame_output_sink`` stays ``None``
+        so zero memory or CPU overhead is incurred. During post-training
+        ``trainer.validate()`` and ``trainer.test()``, ``SaveTestResultsCallback``
+        attaches itself as the active sink.
+
+        Args:
+            step_type (str): Evaluation split identifier (``"val"`` or ``"test"``).
+            dataloader_idx (int): Active dataloader index.
+            prepared (tuple[list[torch.Tensor], list[torch.Tensor], dict[str, Any]]):
+                Stitched ``(estimates, targets, meta_dict)`` tuple.
+        """
+        sink = self._active_frame_output_sink
+        if sink is None:
+            return
+        estimates, targets, meta_dict = prepared
+        if not estimates:
+            return
+        sink.record_eval_batch(
+            step_type=step_type,
+            dataloader_idx=dataloader_idx,
+            estimates=estimates,
+            targets=targets,
+            meta_dict=meta_dict,
+        )
+
     def reset_test_metrics(self) -> None:
-        """Resets both the pooled overall and per-dataset test metric collections."""
+        """Resets pooled overall, per-dataset test metrics, and test loss accumulators."""
         self.metric_collections["test"].reset()
         for collection in self.test_metric_collections.values():
             collection.reset()
+        self.reset_stitched_eval_loss("test")
 
     def training_step(self, batch: dict, idx: int) -> torch.Tensor:
         """
@@ -641,6 +715,7 @@ class BaseLitModel(pl.LightningModule):
             estimates, targets, step_type="val", dataloader_idx=dataloader_idx
         )
         self._metric_step(processed_batch, dataloader_idx, "val", prepared=prepared)
+        self._record_prepared_eval_outputs("val", dataloader_idx, prepared)
 
     def test_step(self, batch: dict, idx: int, dataloader_idx: int = 0) -> None:
         """
@@ -661,6 +736,7 @@ class BaseLitModel(pl.LightningModule):
             estimates, targets, step_type="test", dataloader_idx=dataloader_idx
         )
         self._metric_step(processed_batch, dataloader_idx, "test", prepared=prepared)
+        self._record_prepared_eval_outputs("test", dataloader_idx, prepared)
 
     def predict_step(
         self, batch: dict, batch_idx: int, dataloader_idx: int = 0
@@ -688,5 +764,6 @@ class BaseLitModel(pl.LightningModule):
         # 3. Log the prefixed dictionary
         self.log_dict(prefixed_metrics, sync_dist=True)
 
-        # 4. Reset the metrics for the next epoch
+        # 4. Reset the metrics and stitched loss accumulator for the next epoch
         self.metric_collections["val"].reset()
+        self.reset_stitched_eval_loss("val")
