@@ -24,18 +24,29 @@ class AveragePrecision(BaseMetric):
     full_state_update = False
     requires_reference = True
 
-    def __init__(self, max_sources: int = 4, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        max_sources: int = 4,
+        compute_device: str | torch.device = "cpu",
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
         """Initializes the AveragePrecision metric.
 
         Args:
             max_sources (int, optional): Expected maximum simultaneous sources
                 (determines base class count ``max_sources + 1``). Defaults to ``4``.
+            compute_device (str | torch.device, optional): Torch device used to sort
+                corpus-level precision-recall curves inside ``compute()`` (e.g.,
+                ``"cpu"`` or ``"cuda:0"``). Returned scalar tensors are always on CPU.
+                Defaults to ``"cpu"``.
             *args (Any): Variable length arguments passed to ``BaseMetric``.
             **kwargs (Any): Arbitrary keyword arguments passed to ``BaseMetric``.
         """
         super().__init__(*args, requires_numpy=False, **kwargs)
         self.max_sources = int(max_sources)
         self.num_classes = self.max_sources + 1
+        self.compute_device = torch.device(compute_device)
         self.prob_chunks: list[torch.Tensor] = []
         self.target_chunks: list[torch.Tensor] = []
         self.num_mics_chunks: list[int | None] = []
@@ -145,47 +156,77 @@ class AveragePrecision(BaseMetric):
                 padded_probs.append(F.pad(p, (0, pad_cols), value=0.0))
             else:
                 padded_probs.append(p)
-        all_probs = torch.cat(padded_probs, dim=0)
+        all_probs_cpu = torch.cat(padded_probs, dim=0)
 
-        results: dict[str, torch.Tensor] = {}
-        present_aps: list[torch.Tensor] = []
+        def _eval_on_device(dev: torch.device) -> dict[str, torch.Tensor]:
+            with torch.no_grad():
+                t_dev = all_targets.to(dev)
+                p_dev = all_probs_cpu.to(dev)
+                res_map: dict[str, torch.Tensor] = {}
+                present_aps_list: list[torch.Tensor] = []
 
-        for k in range(effective_num_classes):
-            binary_target = (all_targets == k).to(torch.int64)
-            if int(binary_target.sum().item()) == 0:
-                ap_val = torch.tensor(0.0, dtype=torch.float32)
-            else:
-                ap_raw = binary_average_precision(
-                    all_probs[:, k], binary_target, thresholds=None
+                for k in range(effective_num_classes):
+                    binary_target = (t_dev == k).to(torch.int64)
+                    if int(binary_target.sum().item()) == 0:
+                        ap_val = torch.tensor(0.0, dtype=torch.float32)
+                    else:
+                        ap_raw = binary_average_precision(
+                            p_dev[:, k], binary_target, thresholds=None
+                        )
+                        ap_val = (
+                            torch.nan_to_num(ap_raw, nan=0.0)
+                            .to(dtype=torch.float32)
+                            .cpu()
+                        )
+                        present_aps_list.append(ap_val)
+                    res_map[f"AP_{k}spk"] = ap_val
+
+                res_map["mAP"] = (
+                    torch.stack(present_aps_list).mean()
+                    if present_aps_list
+                    else torch.tensor(0.0, dtype=torch.float32)
                 )
-                ap_val = torch.nan_to_num(ap_raw, nan=0.0).to(torch.float32)
-                present_aps.append(ap_val)
-            results[f"AP_{k}spk"] = ap_val
 
-        results["mAP"] = (
-            torch.stack(present_aps).mean()
-            if present_aps
-            else torch.tensor(0.0, dtype=torch.float32)
-        )
+                vad_target = (t_dev >= 1).to(torch.int64)
+                if int(vad_target.sum().item()) > 0 and p_dev.shape[1] > 1:
+                    vad_prob = p_dev[:, 1:].sum(dim=-1).clamp(0.0, 1.0)
+                    vad_raw = binary_average_precision(
+                        vad_prob, vad_target, thresholds=None
+                    )
+                    res_map["AP_VAD"] = (
+                        torch.nan_to_num(vad_raw, nan=0.0)
+                        .to(dtype=torch.float32)
+                        .cpu()
+                    )
+                else:
+                    res_map["AP_VAD"] = torch.tensor(0.0, dtype=torch.float32)
 
-        # Derived binary VAD (k >= 1) and OSD (k >= 2) Average Precision
-        vad_target = (all_targets >= 1).to(torch.int64)
-        if int(vad_target.sum().item()) > 0 and all_probs.shape[1] > 1:
-            vad_prob = all_probs[:, 1:].sum(dim=-1).clamp(0.0, 1.0)
-            vad_raw = binary_average_precision(vad_prob, vad_target, thresholds=None)
-            results["AP_VAD"] = torch.nan_to_num(vad_raw, nan=0.0).to(torch.float32)
-        else:
-            results["AP_VAD"] = torch.tensor(0.0, dtype=torch.float32)
+                osd_target = (t_dev >= 2).to(torch.int64)
+                if int(osd_target.sum().item()) > 0 and p_dev.shape[1] > 2:
+                    osd_prob = p_dev[:, 2:].sum(dim=-1).clamp(0.0, 1.0)
+                    osd_raw = binary_average_precision(
+                        osd_prob, osd_target, thresholds=None
+                    )
+                    res_map["AP_OSD"] = (
+                        torch.nan_to_num(osd_raw, nan=0.0)
+                        .to(dtype=torch.float32)
+                        .cpu()
+                    )
+                else:
+                    res_map["AP_OSD"] = torch.tensor(0.0, dtype=torch.float32)
+                return res_map
 
-        osd_target = (all_targets >= 2).to(torch.int64)
-        if int(osd_target.sum().item()) > 0 and all_probs.shape[1] > 2:
-            osd_prob = all_probs[:, 2:].sum(dim=-1).clamp(0.0, 1.0)
-            osd_raw = binary_average_precision(osd_prob, osd_target, thresholds=None)
-            results["AP_OSD"] = torch.nan_to_num(osd_raw, nan=0.0).to(torch.float32)
-        else:
-            results["AP_OSD"] = torch.tensor(0.0, dtype=torch.float32)
-
-        return results
+        target_dev = self.compute_device
+        if target_dev.type == "cuda" and torch.cuda.is_available():
+            try:
+                out_res = _eval_on_device(target_dev)
+                return out_res
+            except RuntimeError as exc:
+                log.warning(
+                    f"AveragePrecision GPU compute on {target_dev} failed ({exc}); "
+                    "falling back to CPU."
+                )
+        return _eval_on_device(torch.device("cpu"))
 
     def compute(self) -> dict[str, torch.Tensor]:
         """Computes per-class AP scores, ``mAP``, ``AP_VAD``, and ``AP_OSD``.

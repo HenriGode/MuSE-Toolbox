@@ -8,6 +8,10 @@ import torch
 from muse_toolbox.models.base_model import BaseLitModel
 from muse_toolbox.models.components.feature_extractors import BaseFeatureExtractor
 from muse_toolbox.models.source_counting.estimators import BaseSourceCountEstimator
+from muse_toolbox.models.source_counting.postprocessors import (
+    BasePostProcessor,
+    resolve_postprocessor,
+)
 from muse_toolbox.utils import STFTtransform
 
 log = logging.getLogger(__name__)
@@ -40,6 +44,8 @@ class OSCmodule(BaseLitModel):
         check_causality: bool = False,
         permute_channels: bool = True,
         eval_stitch_mode: str = "auto",
+        post_processor: BasePostProcessor | Any | None = None,
+        strict_postprocessor_causality: bool = True,
     ) -> None:
         """Initializes the OSCmodule.
 
@@ -138,11 +144,31 @@ class OSCmodule(BaseLitModel):
         self.num_mics = num_mics
         self.permute_channels = permute_channels
         self.eval_stitch_mode = eval_stitch_mode
+        self.strict_postprocessor_causality = bool(strict_postprocessor_causality)
+        self.post_processor: BasePostProcessor = resolve_postprocessor(
+            post_processor, transform=transform
+        )
+        est_causal = bool(getattr(source_count_estimator, "causal", False))
+        if (
+            est_causal
+            and self.strict_postprocessor_causality
+            and self.post_processor.is_enabled
+            and not self.post_processor.is_causal
+        ):
+            raise ValueError(
+                f"Causal estimator ({source_count_estimator.__class__.__name__}, causal=True) "
+                f"cannot be paired with non-causal post-processor '{self.post_processor.resolved_tag}' "
+                f"(lookahead_frames={self.post_processor.lookahead_frames}). "
+                "Use a causal post-processor (e.g., causal_hmm, causal_ema, cascade_ema_hmm) "
+                "or set model.strict_postprocessor_causality=false for diagnostic upper-bound evaluation."
+            )
         self._eval_overlap_state: dict[str, dict[str, Any] | None] = {
             "val": None,
             "test": None,
             "predict": None,
         }
+        self._predict_pp_state: dict[tuple[int, str], Any] = {}
+        self._predict_pp_buffer: dict[tuple[int, str], list[torch.Tensor]] = {}
 
         self.num_params = self.count_parameters()
 
@@ -152,6 +178,7 @@ class OSCmodule(BaseLitModel):
                 "cond_feature_extractor",
                 "source_count_estimator",
                 "transform",
+                "post_processor",
             ]
         )
 
@@ -162,6 +189,7 @@ class OSCmodule(BaseLitModel):
             )
         self.hparams["estimator_config"] = self.source_count_estimator.get_config()
         self.hparams["transform_config"] = self.transform.get_config()
+        self.hparams["post_processor_config"] = self.post_processor.get_config()
 
         self._verbose_parameters()
 
@@ -198,6 +226,12 @@ class OSCmodule(BaseLitModel):
 
         if hasattr(self.feature_extractor, "_verbose_parameters"):
             self.feature_extractor._verbose_parameters(indent=indent + "  ")
+        if self.post_processor.is_enabled:
+            log.info(
+                f"{indent}  Post-Processor: {self.post_processor.resolved_tag} "
+                f"(causal={self.post_processor.is_causal}, "
+                f"lookahead_frames={self.post_processor.lookahead_frames})"
+            )
         else:
             log.info(
                 f"{indent}  Feature Extractor: {self.feature_extractor.__class__.__name__}"
@@ -411,12 +445,16 @@ class OSCmodule(BaseLitModel):
         self._eval_overlap_state["test"] = None
 
     def on_predict_epoch_start(self) -> None:
-        """Resets sliding-window overlap buffer state at the start of prediction."""
+        """Resets sliding-window overlap and post-processor states at prediction start."""
         self._eval_overlap_state["predict"] = None
+        self._predict_pp_state.clear()
+        self._predict_pp_buffer.clear()
 
     def on_predict_epoch_end(self) -> None:
-        """Clears sliding-window overlap buffer state at the end of prediction."""
+        """Clears sliding-window overlap and post-processor states at prediction end."""
         self._eval_overlap_state["predict"] = None
+        self._predict_pp_state.clear()
+        self._predict_pp_buffer.clear()
 
     def _prepare_eval_estimates_and_targets(
         self,
@@ -631,20 +669,50 @@ class OSCmodule(BaseLitModel):
         stitched_logits, _, meta_dict = self._prepare_eval_estimates_and_targets(
             processed_batch, "predict", dataloader_idx=dataloader_idx
         )
-        discrete_chunks = [
-            torch.argmax(est_i, dim=-1).detach().cpu() for est_i in stitched_logits
-        ]
+        rec_ids = list(
+            meta_dict.get("recording_id", [f"rec_{i}" for i in range(len(stitched_logits))])
+        )
+        last_flags = list(
+            meta_dict.get("is_last_chunk", [True] * len(stitched_logits))
+        )
+        if not self.post_processor.is_enabled:
+            discrete_chunks = [
+                torch.argmax(est_i, dim=-1).detach().cpu()
+                for est_i in stitched_logits
+            ]
+        elif not self.post_processor.requires_full_recording:
+            discrete_chunks = []
+            for est_i, r_id, is_last in zip(stitched_logits, rec_ids, last_flags):
+                key = (dataloader_idx, str(r_id))
+                state = self._predict_pp_state.get(key)
+                out_pp, new_state = self.post_processor.step(est_i, state=state)
+                if is_last:
+                    self._predict_pp_state.pop(key, None)
+                else:
+                    self._predict_pp_state[key] = new_state
+                discrete_chunks.append(out_pp.counts.detach().cpu())
+        else:
+            discrete_chunks = []
+            for est_i, r_id, is_last in zip(stitched_logits, rec_ids, last_flags):
+                key = (dataloader_idx, str(r_id))
+                buf = self._predict_pp_buffer.setdefault(key, [])
+                buf.append(est_i.detach().cpu())
+                if is_last:
+                    full_logits = (
+                        torch.cat(buf, dim=0) if len(buf) > 1 else buf[0]
+                    )
+                    self._predict_pp_buffer.pop(key, None)
+                    out_pp = self.post_processor.process_recording(full_logits)
+                    discrete_chunks.append(out_pp.counts.detach().cpu())
+                else:
+                    discrete_chunks.append(torch.zeros((0,), dtype=torch.int64))
         batch_len = len(discrete_chunks)
         compact_meta = {
-            "recording_id": list(
-                meta_dict.get("recording_id", [f"rec_{i}" for i in range(batch_len)])
-            ),
+            "recording_id": list(rec_ids[:batch_len]),
             "scenario_id": list(
                 meta_dict.get("scenario_id", [f"sc_{i}" for i in range(batch_len)])
             ),
-            "is_last_chunk": list(
-                meta_dict.get("is_last_chunk", [True] * batch_len)
-            ),
+            "is_last_chunk": list(last_flags[:batch_len]),
         }
         return {
             "estimates": discrete_chunks,

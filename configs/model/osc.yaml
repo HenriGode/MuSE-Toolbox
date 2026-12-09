@@ -1,6 +1,7 @@
 defaults:
   - feature_extractor: log_mel
   - source_count_estimator: transformer
+  - post_processor: none
 
 _target_: muse_toolbox.models.source_counting.osc.OSCmodule
 
@@ -70,3 +71,4 @@ compute_complexity_metrics: True
 check_causality: True
 permute_channels: False
 eval_stitch_mode: "auto" # "auto" uses "overlap_avg" when causal=false and "causal_burnin" when causal=true
+strict_postprocessor_causality: True # Reject non-causal post_processor when source_count_estimator.causal=True

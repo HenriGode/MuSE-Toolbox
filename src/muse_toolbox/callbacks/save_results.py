@@ -20,6 +20,12 @@ from muse_toolbox.callbacks.profile_utils import (
 )
 from muse_toolbox.metrics.base_metric import BaseMetric
 from muse_toolbox.models.base_model import BaseLitModel
+from muse_toolbox.models.source_counting.postprocessors import BasePostProcessor
+from muse_toolbox.models.source_counting.postprocessors.runner import (
+    evaluate_postprocessor_on_dataset_streams,
+    save_postprocessed_split_outputs,
+)
+from muse_toolbox.utils.dsp import STFTtransform
 from muse_toolbox.utils.frame_outputs import FrameOutputBuffer
 
 log = logging.getLogger(__name__)
@@ -512,6 +518,133 @@ class SaveTestResultsCallback(Callback):
         return 0.01
 
     @staticmethod
+    def _get_enabled_postprocessor(
+        pl_module: LightningModule,
+    ) -> BasePostProcessor | None:
+        """Returns active :class:`BasePostProcessor` attached to ``pl_module``, or ``None``."""
+        pp = getattr(pl_module, "post_processor", None)
+        if isinstance(pp, BasePostProcessor) and pp.is_enabled:
+            return pp
+        return None
+
+    def _resolve_postprocessed_base_dir(
+        self, trainer: Trainer, split_folder: str
+    ) -> str:
+        """Resolves ``<run_dir>/<split>/postprocessed`` cleanly matching ``results``."""
+        if self.save_dir is not None:
+            p = Path(self.save_dir)
+            if p.name == "results":
+                return str(p.parent / "postprocessed")
+            return os.path.join(str(p), split_folder, "postprocessed")
+        return os.path.join(
+            self._resolve_base_dir(trainer), split_folder, "postprocessed"
+        )
+
+    @staticmethod
+    def _resolve_transform_for_eval(pl_module: LightningModule) -> STFTtransform:
+        """Returns model STFTtransform or falls back to standard 25ms/10ms 16kHz config."""
+        tf = getattr(pl_module, "transform", None)
+        if isinstance(tf, STFTtransform):
+            return tf
+        return STFTtransform(
+            frame_length=0.025,
+            frame_shift=0.010,
+            sampling_frequency=16000,
+            window_type="hann",
+        )
+
+    @staticmethod
+    def _extract_event_f1_kwargs(
+        metrics_cfg: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Extracts TolerantEventF1 tolerances from model metrics configuration."""
+        tef = (metrics_cfg or {}).get("TolerantEventF1", {}) or {}
+        return {
+            "tolerance_time": float(tef.get("tolerance_time", 1.0)),
+            "past_tolerance_time": float(tef.get("past_tolerance_time", 0.0)),
+            "future_tolerance_time": (
+                float(tef["future_tolerance_time"])
+                if tef.get("future_tolerance_time") is not None
+                else None
+            ),
+            "causal_mode": tef.get("causal_mode", "auto"),
+            "compute_exact_step_metrics": True,
+        }
+
+    def _run_split_postprocessing(
+        self,
+        trainer: Trainer,
+        model: BaseLitModel,
+        pp: BasePostProcessor,
+        split_folder: str,
+        dataset_streams: dict[str, Any],
+        dataset_max_sources: dict[str, int],
+        results_dir: str,
+        metrics_cfg: dict[str, Any] | None,
+        fit_on_stream: bool = False,
+    ) -> None:
+        """Runs configured post-processor over buffered split recordings and writes results."""
+        if fit_on_stream and pp.needs_val_fit:
+            only_stream = next(iter(dataset_streams.values()))
+            pp.fit_from_validation(list(only_stream))
+            # Re-materialize iterator if a one-shot generator was passed (FrameOutputBuffer is already iterable)
+
+        caus_prof = getattr(model, "causality_metrics", None) or {}
+        model_is_causal = bool(
+            getattr(getattr(model, "source_count_estimator", None), "causal", False)
+        )
+        model_la_s = (
+            float(caus_prof["lookahead_s"])
+            if isinstance(caus_prof, dict) and caus_prof.get("lookahead_s") is not None
+            else (0.0 if model_is_causal else None)
+        )
+        model_e2e_s = (
+            float(caus_prof["end_to_end_latency_s"])
+            if isinstance(caus_prof, dict)
+            and caus_prof.get("end_to_end_latency_s") is not None
+            else (
+                float(caus_prof["combined_end_to_end_latency_s"])
+                if isinstance(caus_prof, dict)
+                and caus_prof.get("combined_end_to_end_latency_s") is not None
+                else None
+            )
+        )
+
+        eval_bundle = evaluate_postprocessor_on_dataset_streams(
+            dataset_streams=dataset_streams,
+            postprocessor=pp,
+            transform=self._resolve_transform_for_eval(model),
+            dataset_max_sources=dataset_max_sources,
+            model_is_causal=model_is_causal,
+            event_f1_kwargs=self._extract_event_f1_kwargs(metrics_cfg),
+            event_eval_causal_mode="auto",
+            compute_ap=True,
+        )
+        pp_root = Path(self._resolve_postprocessed_base_dir(trainer, split_folder))
+        res_path = Path(results_dir)
+        save_postprocessed_split_outputs(
+            eval_bundle=eval_bundle,
+            postprocessor=pp,
+            postprocessed_root=pp_root,
+            split=split_folder,
+            model_is_causal=model_is_causal,
+            model_lookahead_s=model_la_s,
+            model_end_to_end_latency_s=model_e2e_s,
+            raw_summary_csv=res_path / f"{split_folder}_metrics_summary.csv",
+            raw_cm_npy=res_path / f"{split_folder}_confusion_matrix.npy",
+            overwrite=self.overwrite_existing_results,
+        )
+        log_scalars = {
+            k: v
+            for k, v in eval_bundle.get("summary_scalars", {}).items()
+            if isinstance(v, (int, float))
+        }
+        if log_scalars:
+            log_summary_dict(
+                trainer, f"{split_folder}_pp/{pp.resolved_tag}", log_scalars
+            )
+
+    @staticmethod
     def _is_standalone_validation(trainer: Trainer) -> bool:
         """Returns ``True`` only during explicit ``trainer.validate()`` (non-sanity)."""
         state = getattr(trainer, "state", None)
@@ -590,7 +723,8 @@ class SaveTestResultsCallback(Callback):
             return
 
         self._val_frame_buffer.reset()
-        if self.save_val_predictions:
+        pp = self._get_enabled_postprocessor(pl_module)
+        if self.save_val_predictions or pp is not None:
             setattr(pl_module, "_active_frame_output_sink", self)
         else:
             setattr(pl_module, "_active_frame_output_sink", None)
@@ -707,6 +841,27 @@ class SaveTestResultsCallback(Callback):
                     frame_shift_s=self._resolve_frame_shift_s(pl_module),
                     compress=self.compress_predictions,
                 )
+        pp = self._get_enabled_postprocessor(pl_module)
+        if pp is not None and self._val_frame_buffer.has_data:
+            val_results_dir = self._resolve_results_dir(trainer, split_folder="val")
+            max_src = int(
+                getattr(
+                    getattr(model, "source_count_estimator", None),
+                    "max_sources",
+                    4,
+                )
+            )
+            self._run_split_postprocessing(
+                trainer=trainer,
+                model=model,
+                pp=pp,
+                split_folder="val",
+                dataset_streams={val_ds_name: self._val_frame_buffer.iter_recordings()},
+                dataset_max_sources={val_ds_name: max_src},
+                results_dir=val_results_dir,
+                metrics_cfg=getattr(model, "metrics_val", None),
+                fit_on_stream=True,
+            )
         self._val_frame_buffer.reset()
 
     def on_test_epoch_start(
@@ -716,17 +871,19 @@ class SaveTestResultsCallback(Callback):
         _ = trainer
         self._test_frame_buffers.clear()
         self._active_test_model = cast(BaseLitModel, pl_module)
-        if self.save_test_predictions:
+        pp = self._get_enabled_postprocessor(pl_module)
+        if self.save_test_predictions or pp is not None:
             setattr(pl_module, "_active_frame_output_sink", self)
         else:
             setattr(pl_module, "_active_frame_output_sink", None)
 
     def _flush_test_frame_buffers(
-        self, trainer: Trainer, model: BaseLitModel
+        self, trainer: Trainer, model: BaseLitModel, clear_buffers: bool = True
     ) -> None:
         """Writes buffered per-dataset stitched test frame outputs to ``.npz`` files."""
         if not self.save_test_predictions or not self._test_frame_buffers:
-            self._test_frame_buffers.clear()
+            if clear_buffers:
+                self._test_frame_buffers.clear()
             return
 
         pred_dir = self._resolve_predictions_dir(trainer, split_folder="test")
@@ -751,6 +908,48 @@ class SaveTestResultsCallback(Callback):
                         frame_shift_s=frame_shift_s,
                         compress=self.compress_predictions,
                     )
+            if clear_buffers:
+                buf.reset()
+        if clear_buffers:
+            self._test_frame_buffers.clear()
+
+    def _finalize_test_postprocessing(
+        self, trainer: Trainer, model: BaseLitModel, out_dir: str, split_folder: str
+    ) -> None:
+        """Evaluates optional post-processor on buffered test streams and frees buffers."""
+        pp = self._get_enabled_postprocessor(model)
+        if pp is not None and self._test_frame_buffers:
+            streams = {
+                ds_name: buf.iter_recordings()
+                for ds_name, buf in self._test_frame_buffers.items()
+                if buf.has_data
+            }
+            if streams:
+                default_ms = int(
+                    getattr(
+                        getattr(model, "source_count_estimator", None),
+                        "max_sources",
+                        4,
+                    )
+                )
+                ds_max_map = {
+                    ds_name: int(
+                        model.test_dataset_max_sources.get(ds_name) or default_ms
+                    )
+                    for ds_name in streams
+                }
+                self._run_split_postprocessing(
+                    trainer=trainer,
+                    model=model,
+                    pp=pp,
+                    split_folder=split_folder,
+                    dataset_streams=streams,
+                    dataset_max_sources=ds_max_map,
+                    results_dir=out_dir,
+                    metrics_cfg=getattr(model, "metrics_test", None),
+                    fit_on_stream=False,
+                )
+        for buf in self._test_frame_buffers.values():
             buf.reset()
         self._test_frame_buffers.clear()
 
@@ -932,7 +1131,7 @@ class SaveTestResultsCallback(Callback):
             )
 
         # 4b. Flush stitched test frame outputs (.npz)
-        self._flush_test_frame_buffers(trainer, model)
+        self._flush_test_frame_buffers(trainer, model, clear_buffers=False)
 
         if combined_df is None or combined_df.empty:
             log.warning("No per-scenario dataframes to save from muse_toolbox.metrics.")
@@ -942,6 +1141,7 @@ class SaveTestResultsCallback(Callback):
                 model,
                 overwrite=self.overwrite_existing_results,
             )
+            self._finalize_test_postprocessing(trainer, model, out_dir, split_folder)
             model.reset_test_metrics()
             return
 
@@ -986,6 +1186,9 @@ class SaveTestResultsCallback(Callback):
             model,
             overwrite=self.overwrite_existing_results,
         )
+
+        # 6c. Run enabled post-processor over buffered stitched test streams
+        self._finalize_test_postprocessing(trainer, model, out_dir, split_folder)
 
         # 7. Reset metrics
         model.reset_test_metrics()

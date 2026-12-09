@@ -1,0 +1,5 @@
+_target_: muse_toolbox.models.source_counting.postprocessors.CausalHysteresisPostProcessor
+min_dwell_ms: 100.0
+min_prob_margin: 0.0
+preserve_soft_scores_for_ap: true
+frame_shift_s: ${transform.frame_shift}

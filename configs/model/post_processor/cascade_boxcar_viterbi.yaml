@@ -1,0 +1,15 @@
+_target_: muse_toolbox.models.source_counting.postprocessors.CascadePostProcessor
+frame_shift_s: ${transform.frame_shift}
+steps:
+  - _target_: muse_toolbox.models.source_counting.postprocessors.TemporalSmoothingPostProcessor
+    mode: "boxcar"
+    causal: false
+    domain: "probs"
+    window_ms: 510.0
+    frame_shift_s: ${transform.frame_shift}
+  - _target_: muse_toolbox.models.source_counting.postprocessors.MarkovPostProcessor
+    decoding_mode: "viterbi"
+    transition_mode: "step_penalized"
+    transition_penalty: 6.0
+    preserve_soft_scores_for_ap: true
+    frame_shift_s: ${transform.frame_shift}

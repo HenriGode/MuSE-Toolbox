@@ -140,7 +140,9 @@ def _build_tiny_osc_model() -> OSCmodule:
     assert bool(cfg.validate) is True
     assert bool(cfg.callbacks.save_test_results.save_val_predictions) is True
     assert bool(cfg.callbacks.save_test_results.save_test_predictions) is True
-    return instantiate(cfg.model)
+    with torch.random.fork_rng():
+        torch.manual_seed(42)
+        return instantiate(cfg.model)
 
 
 def test_frame_output_buffer_roundtrip_and_iter(tmp_path: Path) -> None:

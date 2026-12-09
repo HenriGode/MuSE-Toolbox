@@ -1,0 +1,7 @@
+_target_: muse_toolbox.models.source_counting.postprocessors.TemporalSmoothingPostProcessor
+mode: "ema"
+causal: true
+domain: "probs"
+tau_ms: 150.0
+temperature: 1.0
+frame_shift_s: ${transform.frame_shift}

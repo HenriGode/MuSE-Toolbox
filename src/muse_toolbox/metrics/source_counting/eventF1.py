@@ -20,6 +20,7 @@ def _match_event_lists_optimal(
     past_tolerance: int,
     future_tolerance: int,
     frame_shift: float,
+    build_rows: bool = True,
 ) -> tuple[int, int, int, list[float], list[dict[str, Any]]]:
     """Solves minimum-distance 1D bipartite matching within asymmetric frame bounds.
 
@@ -31,16 +32,57 @@ def _match_event_lists_optimal(
         past_tolerance (int): Maximum allowed frames before ground truth.
         future_tolerance (int): Maximum allowed frames at or after ground truth.
         frame_shift (float): Frame shift duration in seconds.
+        build_rows (bool, optional): Whether to materialize per-event ``TP``/``FN``/``FP``
+            row dictionaries for DataFrame export. Set ``False`` during fast scalar-only
+            hyperparameter sweeps. Defaults to ``True``.
 
     Returns:
         tuple[int, int, int, list[float], list[dict[str, Any]]]:
             ``(tp, fp, fn, matched_delays_s, event_rows)``.
     """
-    event_rows: list[dict[str, Any]] = []
-    delays_s: list[float] = []
-
     n_pred = len(pred_events)
     n_true = len(true_events)
+    if not build_rows:
+        if n_pred == 0 or n_true == 0:
+            return 0, n_pred, n_true, [], []
+        forbidden_cost = 1e9
+        p_frames = np.fromiter(
+            (int(pe["frame"]) for pe in pred_events), dtype=np.int64, count=n_pred
+        )
+        t_frames = np.fromiter(
+            (int(te["frame"]) for te in true_events), dtype=np.int64, count=n_true
+        )
+        p_ks = np.fromiter(
+            (int(pe["k_from"]) for pe in pred_events), dtype=np.int64, count=n_pred
+        )
+        t_ks = np.fromiter(
+            (int(te["k_from"]) for te in true_events), dtype=np.int64, count=n_true
+        )
+        delta = p_frames[:, None] - t_frames[None, :]
+        valid = (delta >= -past_tolerance) & (delta <= future_tolerance)
+        if not np.any(valid):
+            return 0, n_pred, n_true, [], []
+        cost = np.where(
+            valid,
+            np.abs(delta).astype(np.float64)
+            + 1e-4 * np.abs(p_ks[:, None] - t_ks[None, :]).astype(np.float64),
+            forbidden_cost,
+        )
+        row_ind, col_ind = linear_sum_assignment(cost)
+        matched_deltas = delta[row_ind, col_ind]
+        keep = (matched_deltas >= -past_tolerance) & (
+            matched_deltas <= future_tolerance
+        )
+        valid_r = row_ind[keep]
+        valid_c = col_ind[keep]
+        tp_fast = int(valid_r.size)
+        delays_fast = (
+            (p_frames[valid_r] * frame_shift) - (t_frames[valid_c] * frame_shift)
+        ).tolist()
+        return tp_fast, n_pred - tp_fast, n_true - tp_fast, delays_fast, []
+
+    event_rows: list[dict[str, Any]] = []
+    delays_s: list[float] = []
     matched_pred: set[int] = set()
     matched_true: set[int] = set()
 
@@ -442,6 +484,7 @@ class TolerantEventF1(BaseMetric):
         causal_mode: bool | str = "auto",
         estimator_causal: bool = False,
         compute_exact_step_metrics: bool = True,
+        store_event_rows: bool = True,
         *args: Any,
         **kwargs: Any,
     ) -> None:
@@ -474,6 +517,9 @@ class TolerantEventF1(BaseMetric):
                 exact transition-label (``a->b == a->b``) Precision, Recall, F1, Delay,
                 and exact per-event logs alongside direction-matched ``act``/``deact``
                 metrics. Defaults to ``True``.
+            store_event_rows (bool, optional): Materialize per-event row dictionaries
+                and cached DataFrames. Set ``False`` during validation tuning sweeps
+                when only scalar metrics are needed. Defaults to ``True``.
             *args (Any): Variable length arguments passed to ``BaseMetric``.
             **kwargs (Any): Arbitrary keyword arguments passed to ``BaseMetric``.
 
@@ -505,6 +551,7 @@ class TolerantEventF1(BaseMetric):
         self.causal_mode = causal_mode
         self.transform = transform
         self.compute_exact_step_metrics = bool(compute_exact_step_metrics)
+        self.store_event_rows = bool(store_event_rows)
         self.future_tolerance_time = (
             float(future_tolerance_time)
             if future_tolerance_time is not None
@@ -541,10 +588,11 @@ class TolerantEventF1(BaseMetric):
         self._cached_results: dict[str, torch.Tensor] | None = None
         self._cached_events_df: pd.DataFrame | None = None
         self._cached_exact_events_df: pd.DataFrame | None = None
+        self._cached_fp_gt_ratios: tuple[float | None, float | None] = (None, None)
 
     @staticmethod
     def _extract_elementary_events(
-        count_sequence: torch.Tensor,
+        count_sequence: torch.Tensor | np.ndarray,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Extracts multiplicity-aware unit activation and deactivation events.
 
@@ -552,10 +600,11 @@ class TolerantEventF1(BaseMetric):
         into ``|b - a|`` elementary unit transitions sharing timestamp ``t`` and
         preserving both their unit transition label (``k -> k+1`` or ``k -> k-1``)
         and parent raw jump label (``a -> b``). Frame ``t = 0`` is never counted as a
-        transition because differences use ``prepend=count_sequence[:1]``.
+        transition because differences compare ``t`` against ``t - 1`` for ``t >= 1``.
 
         Args:
-            count_sequence (torch.Tensor): 1D integer source-count sequence ``(T,)``.
+            count_sequence (torch.Tensor | np.ndarray): 1D integer source-count
+                sequence ``(T,)``.
 
         Returns:
             tuple[list[dict[str, Any]], list[dict[str, Any]]]: Tuple of
@@ -563,22 +612,32 @@ class TolerantEventF1(BaseMetric):
         """
         act_events: list[dict[str, Any]] = []
         deact_events: list[dict[str, Any]] = []
-        if count_sequence.numel() <= 1:
+        if isinstance(count_sequence, torch.Tensor):
+            if count_sequence.numel() <= 1:
+                return act_events, deact_events
+            arr = count_sequence.detach().cpu().numpy().reshape(-1)
+        else:
+            arr = np.asarray(count_sequence).reshape(-1)
+            if arr.size <= 1:
+                return act_events, deact_events
+
+        change_indices = np.flatnonzero(arr[1:] != arr[:-1]) + 1
+        if change_indices.size == 0:
             return act_events, deact_events
 
-        diffs = torch.diff(count_sequence, prepend=count_sequence[:1])
-        change_indices = (diffs != 0).nonzero(as_tuple=False).squeeze(1)
+        frames_list = change_indices.tolist()
+        prev_list = arr[change_indices - 1].tolist()
+        next_list = arr[change_indices].tolist()
 
-        for idx_tensor in change_indices:
-            frame_idx = int(idx_tensor.item())
-            k_prev = int(count_sequence[frame_idx - 1].item())
-            k_next = int(count_sequence[frame_idx].item())
+        for frame_idx, k_prev_raw, k_next_raw in zip(frames_list, prev_list, next_list):
+            k_prev = int(k_prev_raw)
+            k_next = int(k_next_raw)
             raw_jump = f"{k_prev}->{k_next}"
             if k_next > k_prev:
                 for k in range(k_prev, k_next):
                     act_events.append(
                         {
-                            "frame": frame_idx,
+                            "frame": int(frame_idx),
                             "k_from": k,
                             "step": f"{k}->{k + 1}",
                             "raw_jump": raw_jump,
@@ -588,7 +647,7 @@ class TolerantEventF1(BaseMetric):
                 for k in range(k_prev, k_next, -1):
                     deact_events.append(
                         {
-                            "frame": frame_idx,
+                            "frame": int(frame_idx),
                             "k_from": k,
                             "step": f"{k}->{k - 1}",
                             "raw_jump": raw_jump,
@@ -603,8 +662,10 @@ class TolerantEventF1(BaseMetric):
         event_type: str,
         pred_events: list[dict[str, Any]],
         true_events: list[dict[str, Any]],
+        build_rows: bool | None = None,
     ) -> tuple[int, int, int, list[float], list[dict[str, Any]]]:
         """Solves minimum-distance 1D bipartite matching within configured frame bounds."""
+        use_rows = self.store_event_rows if build_rows is None else bool(build_rows)
         return _match_event_lists_optimal(
             recording_id=recording_id,
             event_type=event_type,
@@ -613,6 +674,7 @@ class TolerantEventF1(BaseMetric):
             past_tolerance=self.past_tolerance,
             future_tolerance=self.future_tolerance,
             frame_shift=self.frame_shift,
+            build_rows=use_rows,
         )
 
     @staticmethod
@@ -804,6 +866,17 @@ class TolerantEventF1(BaseMetric):
                 )
             )
 
+        dir_gt = tp_act + fn_act + tp_deact + fn_deact
+        dir_fp = fp_act + fp_deact
+        ex_gt = ex_tp_act + ex_fn_act + ex_tp_deact + ex_fn_deact
+        ex_fp = ex_fp_act + ex_fp_deact
+        self._last_fp_gt_ratios: tuple[float | None, float | None] = (
+            float(dir_fp / dir_gt) if dir_gt > 0 else None,
+            float(ex_fp / ex_gt)
+            if (self.compute_exact_step_metrics and ex_gt > 0)
+            else None,
+        )
+
         return results, all_rows, all_exact_rows
 
     def _evaluate_all(self) -> None:
@@ -815,13 +888,30 @@ class TolerantEventF1(BaseMetric):
             self._recording_order
         )
         self._cached_results = results
-        self._cached_events_df = pd.DataFrame(all_rows) if all_rows else None
+        self._cached_fp_gt_ratios = self._last_fp_gt_ratios
+        self._cached_events_df = (
+            pd.DataFrame(all_rows) if (self.store_event_rows and all_rows) else None
+        )
         self._cached_exact_events_df = (
             pd.DataFrame(all_exact_rows)
-            if (self.compute_exact_step_metrics and all_exact_rows)
+            if (
+                self.store_event_rows
+                and self.compute_exact_step_metrics
+                and all_exact_rows
+            )
             else None
         )
         self._cache_dirty = False
+
+    def get_fp_to_gt_ratios(self) -> tuple[float | None, float | None]:
+        """Returns ``(fp_to_gt_ratio, exact_fp_to_gt_ratio)`` without building DataFrames.
+
+        Returns:
+            tuple[float | None, float | None]: Direction-matched and exact-step
+                false-positive-to-ground-truth event ratios.
+        """
+        self._evaluate_all()
+        return self._cached_fp_gt_ratios
 
     def compute_by_num_mics(self) -> dict[int, dict[str, float]]:
         """Computes event F1 and detection delay metrics stratified by ``num_mics``.
@@ -903,3 +993,4 @@ class TolerantEventF1(BaseMetric):
         self._cached_results = None
         self._cached_events_df = None
         self._cached_exact_events_df = None
+        self._cached_fp_gt_ratios = (None, None)

@@ -1,0 +1,3 @@
+_target_: muse_toolbox.models.source_counting.postprocessors.IdentityPostProcessor
+enabled: false
+frame_shift_s: ${transform.frame_shift}

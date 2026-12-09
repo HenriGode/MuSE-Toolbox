@@ -248,6 +248,69 @@ class FrameOutputBuffer:
                             np.concatenate(self._rec_targets[rec_id], axis=0)
                         ]
 
+    def iter_recordings(
+        self,
+        as_probs: bool = False,
+        temperature: float = 1.0,
+    ) -> Iterator[dict[str, Any]]:
+        """Yields concatenated per-recording frame outputs directly from memory.
+
+        Matches the dictionary schema produced by :func:`iter_recording_frame_outputs`
+        without requiring an intermediate disk read, allowing live callbacks and
+        offline ``.npz`` evaluators to share identical downstream processing.
+
+        Args:
+            as_probs (bool, optional): Include ``"probs"`` per recording computed via
+                numerically stable float32 softmax. Defaults to ``False``.
+            temperature (float, optional): Softmax temperature when ``as_probs=True``.
+                Defaults to ``1.0``.
+
+        Yields:
+            dict[str, Any]: Per-recording dictionary containing ``"recording_id"``,
+                ``"logits"``, ``"preds"``, ``"targets"`` (or ``None``), ``"num_mics"``,
+                ``"num_frames"``, and optional ``"probs"``.
+        """
+        for rec_id in self._rec_order:
+            logits_chunks = self._rec_logits.get(rec_id, [])
+            if not logits_chunks:
+                continue
+            logits_arr = (
+                np.concatenate(logits_chunks, axis=0)
+                if len(logits_chunks) > 1
+                else logits_chunks[0]
+            )
+            preds = (
+                np.argmax(logits_arr, axis=-1).astype(np.int64)
+                if logits_arr.size > 0
+                else np.zeros((0,), dtype=np.int64)
+            )
+            tgt_chunks = self._rec_targets.get(rec_id, [])
+            if self._has_targets and tgt_chunks:
+                tgt_raw = (
+                    np.concatenate(tgt_chunks, axis=0)
+                    if len(tgt_chunks) > 1
+                    else tgt_chunks[0]
+                )
+                tgt_arr: np.ndarray | None = tgt_raw.astype(np.int64, copy=False)
+            else:
+                tgt_arr = None
+
+            item: dict[str, Any] = {
+                "recording_id": rec_id,
+                "logits": logits_arr,
+                "preds": preds,
+                "targets": tgt_arr,
+                "num_mics": int(self._rec_num_mics.get(rec_id, -1)),
+                "num_frames": int(logits_arr.shape[0]),
+            }
+            if as_probs:
+                item["probs"] = (
+                    _softmax_np(logits_arr, temperature=temperature)
+                    if logits_arr.size > 0
+                    else np.zeros_like(logits_arr, dtype=np.float32)
+                )
+            yield item
+
     def save_npz(
         self,
         out_path: str | Path,
