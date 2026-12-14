@@ -4,14 +4,16 @@ Provides the generic abstraction for all scenario-based data generation,
 saving raw audio/SAD to memory-mappable .npy files, and PyTorch Lightning DataLoaders.
 """
 
-import logging
-import shutil
 from abc import ABC, abstractmethod
-from collections.abc import Sized
+from collections.abc import Mapping, Sequence, Sized
+import logging
 from pathlib import Path
-import numpy as np
+import shutil
+from typing import Any
 
 import lightning as pl
+import numpy as np
+from omegaconf import OmegaConf
 import torch
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
@@ -54,6 +56,7 @@ class BaseDataModule(pl.LightningDataModule, ABC):
         eval_min_context_s: float | None = None,
         precomputed_id: str | None = None,
         mic_count_probs: dict[int, float] | None = None,
+        named_mic_arrays: Sequence[str] | Mapping[str, Any] | None = None,
         single_channel_expansion: bool | None = None,
         include_sad_tensors: bool = True,
         **kwargs
@@ -85,8 +88,12 @@ class BaseDataModule(pl.LightningDataModule, ABC):
                 disk folder ``data/datasets/<precomputed_id>`` is shared without
                 duplicating storage (e.g. ``Rand3-8`` reading ``Rand8`` scenarios).
             mic_count_probs (Optional[dict[int, float]]): Optional discrete probability
-                distribution over microphone counts ``M in {1..8}`` for dynamic
+                distribution over microphone counts ``M >= 1`` for dynamic
                 microphone subsampling in `DynamicChunkDataset`.
+            named_mic_arrays (Sequence[str] | Mapping[str, Any] | None, optional):
+                Optional list or weighted mapping of named sub-arrays for dynamic
+                subsampling in `DynamicChunkDataset`. Mutually exclusive with
+                ``mic_count_probs``. Defaults to ``None``.
             single_channel_expansion (Optional[bool]): Optional override enabling
                 single-channel stream sampling/expansion in `DynamicChunkDataset`.
                 When ``None``, the pipeline sets it automatically from the model's
@@ -115,6 +122,15 @@ class BaseDataModule(pl.LightningDataModule, ABC):
         self.augmentation = augmentation
         self.precomputed_id = str(precomputed_id) if precomputed_id is not None else None
         self.mic_count_probs = dict(mic_count_probs) if mic_count_probs is not None else None
+        if named_mic_arrays is not None:
+            resolved_named = (
+                OmegaConf.to_container(named_mic_arrays, resolve=True)
+                if OmegaConf.is_config(named_mic_arrays)
+                else named_mic_arrays
+            )
+            self.named_mic_arrays = resolved_named
+        else:
+            self.named_mic_arrays = None
         self._explicit_single_channel_expansion: bool | None = (
             bool(single_channel_expansion)
             if single_channel_expansion is not None
@@ -329,6 +345,7 @@ class BaseDataModule(pl.LightningDataModule, ABC):
             eval_chunk_length_s=self.eval_chunk_length_s,
             eval_min_context_s=self.eval_min_context_s,
             mic_count_probs=self.mic_count_probs,
+            named_mic_arrays=self.named_mic_arrays,
             single_channel_expansion=self.single_channel_expansion,
             seed=self.seed if self.seed is not None else 777,
             include_sad_tensors=self.include_sad_tensors,

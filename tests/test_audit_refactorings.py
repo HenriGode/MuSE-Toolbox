@@ -1190,8 +1190,8 @@ def test_dynamic_mic_subsampling_rand3_8_and_single_channel_expansion(
                 sp_dir / f"{key}_meta.pt",
             )
 
-    # Validation errors on invalid mic_count_probs
-    for bad_probs in ({0: 1.0}, {9: 1.0}, {3: 0.5, 4: 0.1}):
+    # Validation errors on invalid mic_count_probs (no artificial M <= 8 cap)
+    for bad_probs in ({0: 1.0}, {-1: 1.0}, {3: 0.5, 4: 0.1}):
         try:
             DynamicChunkDataset(
                 data_dir=base_dir / "val",
@@ -1207,6 +1207,19 @@ def test_dynamic_mic_subsampling_rand3_8_and_single_channel_expansion(
             raise AssertionError(f"Expected ValueError for bad_probs={bad_probs}")
         except ValueError:
             pass
+
+    high_m_ds = DynamicChunkDataset(
+        data_dir=base_dir / "val",
+        split="val",
+        chunk_length_s=3.0,
+        min_context_s=1.5,
+        train_items_per_epoch=None,
+        augmentation={"enabled": False},
+        fs=fs,
+        transform=transform,
+        mic_count_probs={9: 0.5, 10: 0.5},
+    )
+    assert high_m_ds.mic_count_probs == {9: 0.5, 10: 0.5}
 
     # Deterministic per-recording (M, mic_indices) on val across sliding chunks of same recording
     val_ds = DynamicChunkDataset(

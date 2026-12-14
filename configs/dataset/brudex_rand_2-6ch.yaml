@@ -1,0 +1,15 @@
+# configs/dataset/brudex_rand_2-6ch.yaml
+# Zero-storage dynamic combinatorial subsampling of M in {2..6} microphones from precomputed 6-channel BRUDEX scenarios.
+
+defaults:
+  - brudex
+
+id: "J3_BRUDEX_rand_2-6ch"
+precomputed_id: "J3_BRUDEX_6ch"
+
+mic_count_probs:
+  2: 0.2
+  3: 0.2
+  4: 0.2
+  5: 0.2
+  6: 0.2

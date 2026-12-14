@@ -1,36 +1,74 @@
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import logging
 from pathlib import Path
+from typing import Any
+
 import numpy as np
 import torch
 from torch.utils.data import Dataset
-from muse_toolbox.utils import STFTtransform, sample_parameter
-import logging
 
-from muse_toolbox.data.datamodules.base_datamodule import BaseDataModule
-from muse_toolbox.data.databases.base_DBs import BaseSourceDB, BaseRIRsDB, BaseNoiseDB
-from muse_toolbox.data.simulation.base_scenario_generator import BaseScenarioGenerator, ScenarioGenerationConfig
 import muse_toolbox.data.databases as all_dbs
-
-log = logging.getLogger(__name__)
-
-
+from muse_toolbox.data.components.dynamic_chunk_dataset import DynamicChunkDataset
+from muse_toolbox.data.databases.base_DBs import BaseNoiseDB, BaseRIRsDB, BaseSourceDB
 from muse_toolbox.data.databases.brudex_dbs import (
     BrudexNoiseDB,
     BrudexRIRsDB,
     get_brudex_mic_pos,
 )
+from muse_toolbox.data.datamodules.base_datamodule import BaseDataModule
+from muse_toolbox.data.simulation.base_scenario_generator import (
+    BaseScenarioGenerator,
+    ScenarioGenerationConfig,
+)
+from muse_toolbox.utils import STFTtransform, sample_parameter
+
+log = logging.getLogger(__name__)
+
+
+def _resolve_split_reverb_conditions(
+    reverb_conditions: Sequence[Any],
+) -> tuple[list[str], list[str], list[str]]:
+    """Normalizes flat or per-split BRUDEX ``reverb_conditions`` into ``(train, val, test)``.
+
+    Args:
+        reverb_conditions (Sequence[Any]): Either a flat list of condition names shared
+            across all splits (e.g. ``["low", "medium", "high"]``) or a 3-element
+            ``[train_revs, val_revs, test_revs]`` split specification.
+
+    Returns:
+        tuple[list[str], list[str], list[str]]: Reverberation condition lists for
+            ``(train, val, test)``.
+
+    Raises:
+        ValueError: If ``reverb_conditions`` is empty.
+    """
+    rc_list = list(reverb_conditions)
+    if not rc_list:
+        raise ValueError("BrudexConfig.reverb_conditions cannot be empty.")
+
+    if len(rc_list) == 3 and all(
+        isinstance(item, Sequence) and not isinstance(item, (str, bytes))
+        for item in rc_list
+    ):
+        return (
+            [str(x) for x in rc_list[0]],
+            [str(x) for x in rc_list[1]],
+            [str(x) for x in rc_list[2]],
+        )
+
+    shared = [str(x) for x in rc_list]
+    return list(shared), list(shared), list(shared)
+
 
 @dataclass
 class BrudexConfig:
     """Configuration specific to the BRUDEX dataset parameters."""
 
-    reverb_conditions: list[str]
+    reverb_conditions: list[str] | tuple[list[str], list[str], list[str]]
     microphone_arrays: list[str]
     noise_types: tuple[list[str], list[str], list[str]]
     doas: tuple[list[int], list[int], list[int]]
-
-
-from typing import Any
 
 class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
     """
@@ -71,6 +109,11 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
             acc_device (torch.device): Device on which to run accelerated data generation.
         """
         self.brudex_config = brudex_config
+        (
+            self.train_reverb_conditions,
+            self.val_reverb_conditions,
+            self.test_reverb_conditions,
+        ) = _resolve_split_reverb_conditions(brudex_config.reverb_conditions)
         self.train_noise_types, self.val_noise_types, self.test_noise_types = (
             brudex_config.noise_types
         )
@@ -125,10 +168,20 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
             )
         )
 
+        reverb_conditions = (
+            self.train_reverb_conditions
+            if split_name == "train"
+            else (
+                self.val_reverb_conditions
+                if split_name == "val"
+                else self.test_reverb_conditions
+            )
+        )
+
         num_sources = sample_parameter(
             self.config.max_sources
         )  # Use self.config from parent
-        num_sources = min(num_sources, len(self.all_clips), len(doas))
+        num_sources = min(num_sources, self.num_available_speakers, len(doas))
 
         sirs = sample_parameter(
             (
@@ -153,9 +206,7 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
             "signal_length": sample_parameter(
                 self.config.signal_lengths
             ),  # Use self.config
-            "reverb_condition": sample_parameter(
-                self.brudex_config.reverb_conditions
-            ),  # Use self.brudex_config
+            "reverb_condition": sample_parameter(reverb_conditions),
             "microphone_array": mic_array,
             "mic_pos": get_brudex_mic_pos(mic_array),
             "noise_type": sample_parameter(noise_types),
@@ -165,25 +216,17 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
         }
 
     def _get_sources_for_scenario(self, scenario_params: dict[str, Any]) -> list[dict[str, Any]]:
-        """
-        Selects Librispeech clips and assigns DOAs for the sources in a scenario.
+        """Selects clean speech streams/clips and assigns DOAs for the scenario sources.
 
         Args:
             scenario_params (dict[str, Any]): The sampled scenario parameters.
 
         Returns:
-            list[dict[str, Any]]: A list of dictionaries, each describing a source 
-                with its ID, DOA, and file paths.
+            list[dict[str, Any]]: Source descriptors containing unique ``id``, ``doa``,
+                and continuous-stream (or legacy clip) speech metadata.
         """
         num_sources = scenario_params["num_sources"]
-
-        # We need to decide which split to use ('train', 'val', 'test')
-        # We can infer this from the generator's ID
-        split_name = "train"
-        if "val" in self.id:
-            split_name = "val"
-        elif "test" in self.id:
-            split_name = "test"
+        split_name = self._get_split_name()
 
         doas = (
             self.train_doas
@@ -191,29 +234,20 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
             else (self.val_doas if split_name == "val" else self.test_doas)
         )
 
-        # Sample unique speakers, then one clip per speaker
-        speaker_ids = sample_parameter(list(self.all_clips.keys()), num_sources)
-        speech_clips = [
-            sample_parameter(self.all_clips[spk_id]) for spk_id in speaker_ids
-        ]
-        doas = sample_parameter(doas, num_sources)
+        entries = self._sample_unique_speaker_entries(num_sources)
+        sampled_doas = sample_parameter(doas, num_sources)
+        if not isinstance(sampled_doas, (list, tuple, np.ndarray)):
+            sampled_doas = [sampled_doas]
 
-        sources = []
-        for clip_paths, doa in zip(speech_clips, doas):
-            # Use the first file to get speaker and chapter ID.
-            first_path = clip_paths[0]
-            last_path = clip_paths[-1]
-            parts = first_path.stem.split("-")
-            speaker_id_from_file = parts[0]
-            chapter_id = parts[1]
-            first_utterance_id = parts[2]
-            last_utterance_id = last_path.stem.split("-")[2]
-
-            # Construct the unique source_id
-            source_id = f"{speaker_id_from_file}_{chapter_id}_{first_utterance_id}-{last_utterance_id}_{doa}"
-
+        sources: list[dict[str, Any]] = []
+        for i, (entry, doa) in enumerate(zip(entries, sampled_doas)):
+            source_id = f"src{i}_{entry['speaker_key']}_doa{doa}"
             sources.append(
-                {"id": source_id, "doa": doa, "clean_speech_paths": clip_paths}
+                {
+                    **entry,
+                    "id": source_id,
+                    "doa": doa,
+                }
             )
         return sources
 
@@ -249,7 +283,12 @@ class BrudexDataModule(BaseDataModule):
         eval_min_context_s: float | None = None,
         precomputed_id: str | None = None,
         mic_count_probs: dict[int, float] | None = None,
+        named_mic_arrays: Sequence[str] | Mapping[str, Any] | None = None,
         single_channel_expansion: bool | None = None,
+        allowed_reverb_conditions: list[str] | None = None,
+        train_reverb_conditions: list[str] | None = None,
+        val_reverb_conditions: list[str] | None = None,
+        test_reverb_conditions: list[str] | None = None,
         **kwargs: Any,
     ):
         """
@@ -277,6 +316,14 @@ class BrudexDataModule(BaseDataModule):
             precomputed_id (str | None): Shared parent precomputed dataset ID.
             mic_count_probs (dict[int, float] | None): Microphone-count subsampling probabilities.
             single_channel_expansion (bool | None): Single-channel stream mode override.
+            allowed_reverb_conditions (list[str] | None): Optional global reverb condition
+                filter applied when loading precomputed splits via ``DynamicChunkDataset``.
+            train_reverb_conditions (list[str] | None): Optional train-only reverb condition
+                filter overriding ``allowed_reverb_conditions``.
+            val_reverb_conditions (list[str] | None): Optional val-only reverb condition
+                filter overriding ``allowed_reverb_conditions``.
+            test_reverb_conditions (list[str] | None): Optional test-only reverb condition
+                filter overriding ``allowed_reverb_conditions``.
         """
         # --- Step 1: Call parent constructor and perform simple assignments ---
         super().__init__(
@@ -299,11 +346,32 @@ class BrudexDataModule(BaseDataModule):
             augmentation=augmentation,
             precomputed_id=precomputed_id,
             mic_count_probs=mic_count_probs,
+            named_mic_arrays=named_mic_arrays,
             single_channel_expansion=single_channel_expansion,
             **kwargs,
         )
         self.brudex_config = brudex_config
         self.clean_speech_databases_configs = clean_speech_databases
+        self.allowed_reverb_conditions = (
+            [str(x) for x in allowed_reverb_conditions]
+            if allowed_reverb_conditions is not None
+            else None
+        )
+        self.train_reverb_conditions = (
+            [str(x) for x in train_reverb_conditions]
+            if train_reverb_conditions is not None
+            else None
+        )
+        self.val_reverb_conditions = (
+            [str(x) for x in val_reverb_conditions]
+            if val_reverb_conditions is not None
+            else None
+        )
+        self.test_reverb_conditions = (
+            [str(x) for x in test_reverb_conditions]
+            if test_reverb_conditions is not None
+            else None
+        )
 
         # --- Step 2: Delegate complex initialization to helper methods ---
         self._init_clean_speech_dbs()
@@ -311,6 +379,68 @@ class BrudexDataModule(BaseDataModule):
 
         # --- Step 3: Final logging call ---
         self._verbose_parameters()
+
+    def _get_allowed_keys_for_split(self, split: str) -> tuple[list[str] | None, str | None]:
+        """Filters precomputed BRUDEX scenarios by configured split reverb conditions."""
+        split_filter = {
+            "train": self.train_reverb_conditions,
+            "val": self.val_reverb_conditions,
+            "test": self.test_reverb_conditions,
+        }.get(split) or self.allowed_reverb_conditions
+
+        if split_filter is None:
+            return None, None
+
+        allowed_set = {str(x) for x in split_filter}
+        split_dir = self.precomputed_dir / split
+        meta_paths = sorted(split_dir.glob("*_meta.pt"))
+        if not meta_paths:
+            raise FileNotFoundError(
+                f"No *_meta.pt files found in {split_dir} while filtering reverb_conditions={sorted(allowed_set)}."
+            )
+
+        matched_keys: list[str] = []
+        for meta_path in meta_paths:
+            meta = torch.load(meta_path, weights_only=False)
+            sp = meta.get("scenario_params", {}) if isinstance(meta, dict) else {}
+            rev = sp.get("reverb_condition") if isinstance(sp, dict) else None
+            if rev is not None and str(rev) in allowed_set:
+                matched_keys.append(meta_path.name[: -len("_meta.pt")])
+
+        if not matched_keys:
+            raise ValueError(
+                f"No scenarios matched reverb_conditions={sorted(allowed_set)} in {split_dir}."
+            )
+
+        tag = "rev_" + "-".join(sorted(allowed_set))
+        log.info(
+            f"[BRUDEX/{split}] Filtered {len(matched_keys)}/{len(meta_paths)} scenarios "
+            f"for reverb_conditions={sorted(allowed_set)}."
+        )
+        return matched_keys, tag
+
+    def _get_scenario_generator_dataset(self, split: str) -> Dataset:
+        """Instantiates DynamicChunkDataset for a BRUDEX split with optional reverb filtering."""
+        allowed_keys, index_subset_tag = self._get_allowed_keys_for_split(split)
+        return DynamicChunkDataset(
+            data_dir=self.precomputed_dir / split,
+            split=split,
+            chunk_length_s=self.chunk_length_s,
+            min_context_s=self.min_context_s,
+            train_items_per_epoch=self.train_items_per_epoch,
+            augmentation=self.augmentation,
+            fs=self.sampling_frequency,
+            transform=self.transform,
+            eval_chunk_length_s=self.eval_chunk_length_s,
+            eval_min_context_s=self.eval_min_context_s,
+            allowed_keys=allowed_keys,
+            mic_count_probs=self.mic_count_probs,
+            named_mic_arrays=self.named_mic_arrays,
+            single_channel_expansion=self.single_channel_expansion,
+            seed=self.seed if self.seed is not None else 777,
+            index_subset_tag=index_subset_tag,
+            include_sad_tensors=self.include_sad_tensors,
+        )
 
     def _init_clean_speech_dbs(self) -> None:
         """Dynamically finds and instantiates clean speech database managers."""
@@ -356,19 +486,24 @@ class BrudexDataModule(BaseDataModule):
             )
         )
 
+        train_revs, val_revs, test_revs = _resolve_split_reverb_conditions(
+            self.brudex_config.reverb_conditions
+        )
+        all_reverbs = list(dict.fromkeys([*train_revs, *val_revs, *test_revs]))
+
         brudex_dir = self.data_dir / "databases" / "brudex"
 
         self.rir_db = BrudexRIRsDB(
             root_dir=brudex_dir,
             sampling_frequency=self.sampling_frequency,
-            reverb_conditions=self.brudex_config.reverb_conditions,
+            reverb_conditions=all_reverbs,
             doas=all_doas,
             microphone_arrays=self.brudex_config.microphone_arrays,
         )
         self.noise_db = BrudexNoiseDB(
             root_dir=brudex_dir,
             sampling_frequency=self.sampling_frequency,
-            reverb_conditions=self.brudex_config.reverb_conditions,
+            reverb_conditions=all_reverbs,
             noise_types=all_noise_types,
             microphone_arrays=self.brudex_config.microphone_arrays,
         )

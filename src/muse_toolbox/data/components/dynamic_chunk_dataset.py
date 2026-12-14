@@ -1,3 +1,4 @@
+from collections.abc import Mapping, Sequence
 import hashlib
 import logging
 import math
@@ -5,9 +6,10 @@ import os
 import random
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import numpy as np
+from omegaconf import OmegaConf
 import torch
 from torch.utils.data import Dataset
 
@@ -15,6 +17,7 @@ from muse_toolbox.data.databases.ami import get_ami_array_mic_pos
 from muse_toolbox.data.databases.brudex_dbs import (
     MICROPHONE_CHANNEL_MAPPING,
     get_brudex_mic_pos,
+    resolve_brudex_array_name,
 )
 from muse_toolbox.data.simulation.scenario_generation import Segment
 from muse_toolbox.utils import STFTtransform
@@ -186,6 +189,7 @@ class DynamicChunkDataset(Dataset):
         eval_min_context_s: float | None = None,
         allowed_keys: set[str] | list[str] | None = None,
         mic_count_probs: Mapping[int, float] | None = None,
+        named_mic_arrays: Sequence[str] | Mapping[str, Any] | None = None,
         single_channel_expansion: bool = False,
         seed: int = 777,
         index_subset_tag: str | None = None,
@@ -217,9 +221,15 @@ class DynamicChunkDataset(Dataset):
             allowed_keys (set[str] | list[str] | None): Optional collection of
                 recording keys (``"{meeting_id}_{array_id}"``) to include.
             mic_count_probs (Mapping[int, float] | None, optional): Optional mapping from
-                microphone counts ``M in {1..8}`` to sampling probabilities summing to
+                microphone counts ``M >= 1`` to sampling probabilities summing to
                 ``1.0`` for dynamic subsampling of precomputed arrays (e.g. ``Rand3-8``
-                from ``Rand8``). Defaults to ``None`` (use all channels).
+                from ``Rand8``). Mutually exclusive with ``named_mic_arrays``.
+                Defaults to ``None`` (use all channels).
+            named_mic_arrays (Sequence[str] | Mapping[str, Any] | None, optional):
+                Optional list of predefined BRUDEX array names (or mapping
+                ``{name: weight_or_indices}``) for dynamic zero-storage sub-array
+                subsampling. Mutually exclusive with ``mic_count_probs``.
+                Defaults to ``None``.
             single_channel_expansion (bool, optional): If ``True``, serves single-channel
                 streams: random microphone per training chunk, one deterministic-random
                 microphone per recording on `"val"`, and exhaustive expansion over all
@@ -266,9 +276,18 @@ class DynamicChunkDataset(Dataset):
         self.fs = int(fs)
         self.transform = transform
         self.allowed_keys = set(allowed_keys) if allowed_keys is not None else None
+        if mic_count_probs is not None and named_mic_arrays is not None:
+            raise ValueError(
+                "Specify at most one of 'mic_count_probs' or 'named_mic_arrays', not both."
+            )
         self.mic_count_probs = (
             self._validate_and_normalize_mic_count_probs(mic_count_probs)
             if mic_count_probs is not None
+            else None
+        )
+        self.named_mic_arrays: list[tuple[str, list[int], float]] | None = (
+            self._validate_and_normalize_named_mic_arrays(named_mic_arrays)
+            if named_mic_arrays is not None
             else None
         )
         self.single_channel_expansion = bool(single_channel_expansion)
@@ -293,6 +312,7 @@ class DynamicChunkDataset(Dataset):
         self.recording_weights: list[float] = []
         self.grid: list[tuple[str, int, bool]] = []
         self._grid_mic_override: list[list[int] | None] = []
+        self._grid_array_name_override: list[str | None] = []
         self._grid_rec_id_override: list[str | None] = []
         self._eval_recording_mic_indices: dict[str, list[int]] = {}
 
@@ -335,15 +355,15 @@ class DynamicChunkDataset(Dataset):
         """Validates and normalizes a discrete microphone-count probability table.
 
         Args:
-            mic_count_probs (Mapping[int, float]): Mapping from integer microphone
-                count ``M in {1..8}`` to probability mass summing to ``1.0``.
+            mic_count_probs (Mapping[int, float]): Mapping from positive integer
+                microphone count ``M >= 1`` to probability mass summing to ``1.0``.
 
         Returns:
             dict[int, float]: Sorted normalized mapping `{M: probability}`.
 
         Raises:
-            ValueError: If the mapping is empty, contains keys outside ``1..8``,
-                contains negative probabilities, or does not sum to ``1.0``.
+            ValueError: If the mapping is empty, contains keys ``< 1``, contains
+                negative probabilities, or does not sum to ``1.0``.
         """
         if not mic_count_probs:
             raise ValueError("mic_count_probs must be a non-empty dictionary.")
@@ -362,9 +382,9 @@ class DynamicChunkDataset(Dataset):
                 raise ValueError(
                     f"Microphone count key '{raw_m}' must be an integer."
                 )
-            if not (1 <= m_int <= 8):
+            if m_int < 1:
                 raise ValueError(
-                    f"Microphone count key {m_int} out of allowed range [1, 8]."
+                    f"Microphone count key {m_int} must be >= 1."
                 )
             p_val = float(raw_p)
             if p_val < 0.0 or not np.isfinite(p_val):
@@ -380,6 +400,231 @@ class DynamicChunkDataset(Dataset):
             )
 
         return {m: parsed[m] / total_prob for m in sorted(parsed.keys())}
+
+    @staticmethod
+    def _validate_and_normalize_named_mic_arrays(
+        named_mic_arrays: Sequence[str] | Mapping[str, Any],
+    ) -> list[tuple[str, list[int], float]]:
+        """Validates and normalizes named sub-array definitions into ``(name, indices, prob)``.
+
+        Supports both a flat sequence of array names from ``MICROPHONE_CHANNEL_MAPPING``
+        (sampled uniformly) and a mapping ``{array_name: weight}`` or
+        ``{array_name: [ch0, ch1, ...]}``.
+
+        Args:
+            named_mic_arrays (Sequence[str] | Mapping[str, Any]): Configured array subset
+                names, weighted array names, or custom explicit channel-index mappings.
+
+        Returns:
+            list[tuple[str, list[int], float]]: Normalized list of
+                ``(array_name, physical_channel_indices, probability)`` entries.
+
+        Raises:
+            ValueError: If empty, malformed, containing unknown array names, invalid
+                channel indices, or non-positive weights.
+        """
+        raw = (
+            OmegaConf.to_container(named_mic_arrays, resolve=True)
+            if OmegaConf.is_config(named_mic_arrays)
+            else named_mic_arrays
+        )
+        if isinstance(raw, (str, bytes)) or not raw:
+            raise ValueError(
+                "named_mic_arrays must be a non-empty list of array names or mapping."
+            )
+
+        entries: list[tuple[str, list[int], float]] = []
+        if isinstance(raw, Mapping):
+            first_val = next(iter(raw.values()))
+            if isinstance(first_val, Sequence) and not isinstance(
+                first_val, (str, bytes)
+            ):
+                n_items = len(raw)
+                prob = 1.0 / float(n_items)
+                for raw_name, raw_idxs in raw.items():
+                    name = str(raw_name).strip()
+                    if not name:
+                        raise ValueError("Array name keys in named_mic_arrays cannot be empty.")
+                    if not isinstance(raw_idxs, Sequence) or isinstance(
+                        raw_idxs, (str, bytes)
+                    ):
+                        raise ValueError(
+                            f"Expected channel index sequence for '{name}', got {type(raw_idxs)}."
+                        )
+                    idxs: list[int] = []
+                    seen: set[int] = set()
+                    for ch in raw_idxs:
+                        if isinstance(ch, bool):
+                            raise ValueError(f"Channel index for '{name}' cannot be bool.")
+                        ch_int = int(ch)
+                        if ch_int < 0 or ch_int in seen:
+                            raise ValueError(
+                                f"Invalid or duplicate channel index {ch_int} for '{name}'."
+                            )
+                        seen.add(ch_int)
+                        idxs.append(ch_int)
+                    if not idxs:
+                        raise ValueError(f"Channel index list for '{name}' cannot be empty.")
+                    entries.append((name, idxs, prob))
+                return entries
+
+            weighted: list[tuple[str, list[int], float]] = []
+            total_w = 0.0
+            for raw_name, raw_w in raw.items():
+                name = str(raw_name).strip()
+                if name not in MICROPHONE_CHANNEL_MAPPING:
+                    raise ValueError(
+                        f"Unknown array '{name}' in named_mic_arrays. "
+                        f"Valid options: {sorted(MICROPHONE_CHANNEL_MAPPING.keys())}"
+                    )
+                if isinstance(raw_w, bool):
+                    raise ValueError(f"Weight for '{name}' cannot be bool.")
+                w_val = float(raw_w)
+                if w_val < 0.0 or not np.isfinite(w_val):
+                    raise ValueError(
+                        f"Weight for '{name}' must be finite and >= 0, got {raw_w}."
+                    )
+                if w_val > 0.0:
+                    weighted.append(
+                        (name, list(MICROPHONE_CHANNEL_MAPPING[name]), w_val)
+                    )
+                    total_w += w_val
+            if total_w <= 0.0 or not weighted:
+                raise ValueError("named_mic_arrays weights must sum to > 0.")
+            return [(n, idxs, w / total_w) for n, idxs, w in weighted]
+
+        if isinstance(raw, Sequence):
+            seen_names: set[str] = set()
+            names: list[str] = []
+            for item in raw:
+                if not isinstance(item, str):
+                    raise ValueError(
+                        f"Entries in named_mic_arrays list must be strings, got {type(item)}."
+                    )
+                name = item.strip()
+                if name not in MICROPHONE_CHANNEL_MAPPING:
+                    raise ValueError(
+                        f"Unknown array '{name}' in named_mic_arrays. "
+                        f"Valid options: {sorted(MICROPHONE_CHANNEL_MAPPING.keys())}"
+                    )
+                if name in seen_names:
+                    raise ValueError(f"Duplicate array '{name}' in named_mic_arrays.")
+                seen_names.add(name)
+                names.append(name)
+            prob = 1.0 / float(len(names))
+            for name in names:
+                entries.append((name, list(MICROPHONE_CHANNEL_MAPPING[name]), prob))
+            return entries
+
+        raise ValueError(
+            f"Unsupported type for named_mic_arrays: {type(named_mic_arrays)}"
+        )
+
+    def _sample_mic_selection(
+        self,
+        key: str,
+        m_avail: int,
+        rng: random.Random | Any = random,
+    ) -> tuple[list[int], str | None]:
+        """Samples local channel slice indices and optional canonical array name.
+
+        Args:
+            key (str): Recording identifier in ``self.meta_data``.
+            m_avail (int): Number of physical channels present in the stored recording.
+            rng (random.Random | Any, optional): PRNG supporting ``choices``/``sample``.
+
+        Returns:
+            tuple[list[int], str | None]: Tuple ``(local_channel_indices, array_name)``.
+
+        Raises:
+            ValueError: If ``named_mic_arrays`` is configured and no candidate sub-array
+                is compatible with recording ``key``.
+        """
+        if self.named_mic_arrays is not None:
+            base_meta = self.meta_data.get(key, {})
+            base_sp = base_meta.get("scenario_params", {}) if isinstance(base_meta, dict) else {}
+            base_arr = base_sp.get("microphone_array") if isinstance(base_sp, dict) else None
+
+            candidates: list[tuple[str, list[int]]] = []
+            cand_weights: list[float] = []
+            if (
+                isinstance(base_arr, str)
+                and base_arr in MICROPHONE_CHANNEL_MAPPING
+                and len(MICROPHONE_CHANNEL_MAPPING[base_arr]) == m_avail
+            ):
+                phys_to_local = {
+                    int(ch): loc
+                    for loc, ch in enumerate(MICROPHONE_CHANNEL_MAPPING[base_arr])
+                }
+                for name, phys_idxs, prob in self.named_mic_arrays:
+                    if all(int(ch) in phys_to_local for ch in phys_idxs):
+                        local_idxs = [phys_to_local[int(ch)] for ch in phys_idxs]
+                        candidates.append((name, local_idxs))
+                        cand_weights.append(prob)
+            else:
+                for name, idxs, prob in self.named_mic_arrays:
+                    if all(0 <= int(ch) < m_avail for ch in idxs):
+                        candidates.append((name, [int(ch) for ch in idxs]))
+                        cand_weights.append(prob)
+
+            if not candidates:
+                raise ValueError(
+                    f"None of configured named_mic_arrays fit recording '{key}' "
+                    f"(m_avail={m_avail}, base_array={base_arr})."
+                )
+            chosen_name, chosen_local = rng.choices(
+                candidates, weights=cand_weights, k=1
+            )[0]
+            return list(chosen_local), chosen_name
+
+        if self.mic_count_probs is not None:
+            return self._sample_mic_subset(m_avail, rng=rng), None
+
+        return list(range(m_avail)), None
+
+    def _resolve_effective_array_and_mic_ids(
+        self,
+        key: str,
+        m_avail: int,
+        local_mic_indices: list[int],
+        chosen_array_name: str | None,
+    ) -> tuple[list[int], str | None]:
+        """Resolves physical channel IDs and canonical ``microphone_array`` label.
+
+        Args:
+            key (str): Recording key in ``self.meta_data``.
+            m_avail (int): Channel count of the underlying precomputed audio.
+            local_mic_indices (list[int]): Local slice indices applied to the tensor.
+            chosen_array_name (str | None): Explicit sub-array name if sampled from
+                ``named_mic_arrays``.
+
+        Returns:
+            tuple[list[int], str | None]: ``(reported_mic_ids, effective_array_name)``.
+        """
+        base_meta = self.meta_data.get(key, {})
+        base_sp = base_meta.get("scenario_params", {}) if isinstance(base_meta, dict) else {}
+        orig_arr = base_sp.get("microphone_array") if isinstance(base_sp, dict) else None
+
+        if (
+            isinstance(orig_arr, str)
+            and orig_arr in MICROPHONE_CHANNEL_MAPPING
+            and len(MICROPHONE_CHANNEL_MAPPING[orig_arr]) == m_avail
+        ):
+            base_phys = MICROPHONE_CHANNEL_MAPPING[orig_arr]
+            phys_mic_ids = [int(base_phys[i]) for i in local_mic_indices]
+            eff_name = (
+                chosen_array_name
+                if chosen_array_name is not None
+                else resolve_brudex_array_name(phys_mic_ids)
+            )
+            return phys_mic_ids, eff_name
+
+        eff_name = (
+            chosen_array_name
+            if chosen_array_name is not None
+            else (str(orig_arr) if orig_arr is not None else None)
+        )
+        return list(local_mic_indices), eff_name
 
     @staticmethod
     def _make_recording_rng(seed: int, split: str, key: str) -> random.Random:
@@ -629,6 +874,7 @@ class DynamicChunkDataset(Dataset):
         """Builds the ordered sliding-window chunk grid for validation and test splits."""
         self.grid = []
         self._grid_mic_override = []
+        self._grid_array_name_override = []
         self._grid_rec_id_override = []
         self._eval_recording_mic_indices = {}
         if self.split != "train":
@@ -658,6 +904,7 @@ class DynamicChunkDataset(Dataset):
                             is_last_chunk = chunk_pos == (num_chunks - 1)
                             self.grid.append((key, s_idx, is_last_chunk))
                             self._grid_mic_override.append(mic_list)
+                            self._grid_array_name_override.append(None)
                             self._grid_rec_id_override.append(rec_id)
                     else:
                         for ch_idx in range(m_avail):
@@ -667,18 +914,22 @@ class DynamicChunkDataset(Dataset):
                                 is_last_chunk = chunk_pos == (num_chunks - 1)
                                 self.grid.append((key, s_idx, is_last_chunk))
                                 self._grid_mic_override.append(mic_list)
+                                self._grid_array_name_override.append(None)
                                 self._grid_rec_id_override.append(rec_id)
                 else:
-                    if self.mic_count_probs is not None:
+                    if self.named_mic_arrays is not None or self.mic_count_probs is not None:
                         rng = self._make_recording_rng(self.seed, self.split, key)
-                        mic_list = self._sample_mic_subset(m_avail, rng=rng)
+                        mic_list, arr_name = self._sample_mic_selection(
+                            key, m_avail, rng=rng
+                        )
                     else:
-                        mic_list = list(range(m_avail))
+                        mic_list, arr_name = list(range(m_avail)), None
                     self._eval_recording_mic_indices[key] = mic_list
                     for chunk_pos, s_idx in enumerate(starts):
                         is_last_chunk = chunk_pos == (num_chunks - 1)
                         self.grid.append((key, s_idx, is_last_chunk))
                         self._grid_mic_override.append(mic_list)
+                        self._grid_array_name_override.append(arr_name)
                         self._grid_rec_id_override.append(key)
 
     def __len__(self) -> int:
@@ -781,12 +1032,15 @@ class DynamicChunkDataset(Dataset):
                 ]
                 key = random.choices(valid_keys, weights=aug_weights, k=1)[0]
 
+        chosen_array_name: str | None = None
         if apply_aug:
             m_avail = self.recording_num_mics[key]
             if self.single_channel_expansion:
                 mic_indices = [int(random.randrange(m_avail))]
-            elif self.mic_count_probs is not None:
-                mic_indices = self._sample_mic_subset(m_avail, rng=random)
+            elif self.named_mic_arrays is not None or self.mic_count_probs is not None:
+                mic_indices, chosen_array_name = self._sample_mic_selection(
+                    key, m_avail, rng=random
+                )
             else:
                 mic_indices = list(range(m_avail))
 
@@ -851,8 +1105,13 @@ class DynamicChunkDataset(Dataset):
                 if self.single_channel_expansion:
                     mic_indices = [int(random.randrange(m_avail))]
                     recording_id = f"{key}_ch{mic_indices[0]}"
-                elif self.mic_count_probs is not None:
-                    mic_indices = self._sample_mic_subset(m_avail, rng=random)
+                elif (
+                    self.named_mic_arrays is not None
+                    or self.mic_count_probs is not None
+                ):
+                    mic_indices, chosen_array_name = self._sample_mic_selection(
+                        key, m_avail, rng=random
+                    )
                     recording_id = key
                 else:
                     mic_indices = list(range(m_avail))
@@ -866,6 +1125,7 @@ class DynamicChunkDataset(Dataset):
                     if mic_override is not None
                     else list(range(m_avail))
                 )
+                chosen_array_name = self._grid_array_name_override[idx]
                 recording_id = self._grid_rec_id_override[idx] or key
                 is_first_chunk = start_idx == 0
 
@@ -883,10 +1143,20 @@ class DynamicChunkDataset(Dataset):
             base_meta = self.meta_data[key].copy()
 
         num_mics = len(mic_indices)
+        reported_mic_ids, effective_array_name = (
+            self._resolve_effective_array_and_mic_ids(
+                key=key,
+                m_avail=m_avail,
+                local_mic_indices=mic_indices,
+                chosen_array_name=chosen_array_name,
+            )
+        )
         scenario_params = dict(base_meta.get("scenario_params", {}))
         scenario_params["augmentation_applied"] = bool(apply_aug)
         scenario_params["num_mics"] = num_mics
-        scenario_params["mic_indices"] = list(mic_indices)
+        scenario_params["mic_indices"] = list(reported_mic_ids)
+        if effective_array_name is not None:
+            scenario_params["microphone_array"] = effective_array_name
         scenario_params["recording_id"] = recording_id
         if "mic_pos" in scenario_params and scenario_params["mic_pos"] is not None:
             if len(mic_indices) != m_avail or mic_indices != list(range(m_avail)):
@@ -931,11 +1201,16 @@ class DynamicChunkDataset(Dataset):
         else:
             source_count = sad_tensor.sum(dim=0)
 
+        rev_cond_raw = scenario_params.get("reverb_condition")
         meta_updates: dict[str, Any] = {
             "scenario_id": f"{recording_id}_{start_time:.2f}",
             "recording_id": recording_id,
             "num_mics": num_mics,
-            "mic_indices": list(mic_indices),
+            "mic_indices": list(reported_mic_ids),
+            "microphone_array": effective_array_name,
+            "reverb_condition": (
+                str(rev_cond_raw) if rev_cond_raw is not None else None
+            ),
             "start_time": start_time,
             "start_sample": int(start_idx),
             "hop_samples": int(self.hop_samples),

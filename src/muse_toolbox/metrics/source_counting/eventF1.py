@@ -582,6 +582,7 @@ class TolerantEventF1(BaseMetric):
         self._recording_preds: dict[str, list[torch.Tensor]] = {}
         self._recording_targets: dict[str, list[torch.Tensor]] = {}
         self._recording_num_mics: dict[str, int | None] = {}
+        self._recording_reverb_cond: dict[str, str | None] = {}
         self._recording_order: list[str] = []
 
         self._cache_dirty: bool = True
@@ -729,6 +730,9 @@ class TolerantEventF1(BaseMetric):
                 self._recording_num_mics[rec_id] = self._extract_item_num_mics(
                     meta, idx
                 )
+                self._recording_reverb_cond[rec_id] = (
+                    self._extract_item_reverb_condition(meta, idx)
+                )
 
             self._recording_preds[rec_id].append(p_cpu[:min_len])
             self._recording_targets[rec_id].append(t_cpu[:min_len])
@@ -756,6 +760,26 @@ class TolerantEventF1(BaseMetric):
             return int(val)
         except (TypeError, ValueError):
             return None
+
+    @staticmethod
+    def _extract_item_reverb_condition(meta: dict[str, Any], idx: int) -> str | None:
+        """Extracts string ``reverb_condition`` for batch item ``idx`` if present."""
+        if not isinstance(meta, dict):
+            return None
+        val: Any = None
+        top_rev = meta.get("reverb_condition")
+        if isinstance(top_rev, list) and idx < len(top_rev):
+            val = top_rev[idx]
+        elif isinstance(top_rev, str):
+            val = top_rev
+        if val is None:
+            sp_list = meta.get("scenario_params")
+            if isinstance(sp_list, list) and idx < len(sp_list) and isinstance(sp_list[idx], dict):
+                val = sp_list[idx].get("reverb_condition")
+        if val is None:
+            return None
+        s_val = str(val).strip()
+        return None if s_val.lower() in {"", "none", "nan"} else s_val
 
     def _compute_for_recording_ids(
         self, recording_ids: list[str]
@@ -932,6 +956,26 @@ class TolerantEventF1(BaseMetric):
             out[nm] = {k: float(v.item()) for k, v in res.items()}
         return out
 
+    def compute_by_reverb_condition(self) -> dict[str, dict[str, float]]:
+        """Computes event F1 and detection delay metrics stratified by ``reverb_condition``.
+
+        Returns:
+            dict[str, dict[str, float]]: Ordered mapping ``{reverb_condition: metrics_dict}``.
+        """
+        grouped: dict[str, list[str]] = {}
+        for rec_id in self._recording_order:
+            rev = self._recording_reverb_cond.get(rec_id)
+            if not rev:
+                continue
+            grouped.setdefault(rev, []).append(rec_id)
+
+        rev_order = {"low": 0, "medium": 1, "high": 2}
+        out: dict[str, dict[str, float]] = {}
+        for rev in sorted(grouped.keys(), key=lambda x: (rev_order.get(x, 99), x)):
+            res, _, _ = self._compute_for_recording_ids(grouped[rev])
+            out[rev] = {k: float(v.item()) for k, v in res.items()}
+        return out
+
     def compute(self) -> dict[str, torch.Tensor]:
         """Computes aggregated precision, recall, F1, and detection delay metrics.
 
@@ -988,6 +1032,7 @@ class TolerantEventF1(BaseMetric):
         self._recording_preds = {}
         self._recording_targets = {}
         self._recording_num_mics = {}
+        self._recording_reverb_cond = {}
         self._recording_order = []
         self._cache_dirty = True
         self._cached_results = None

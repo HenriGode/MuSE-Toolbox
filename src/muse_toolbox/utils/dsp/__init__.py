@@ -1,8 +1,9 @@
-from .acoustic_simulation import (
+from muse_toolbox.utils.dsp.acoustic_simulation import (
     calculate_t60,
     circularPositions,
     convolve_clean2microphone,
     convolve_white2microphone,
+    loop_noise_equal_power,
     rir2rtf,
     save_rirNoise2wav,
     simDiffuseNoise,
@@ -10,10 +11,19 @@ from .acoustic_simulation import (
     simRIR_shoebox,
     simRIR_shoebox_PRA,
 )
-from .beamforming import Beamformer, calc_beam_pattern
-from .plotting import plot_coherence, plot_phaseogram, plot_spectrogram
-from .power import compute_power, compute_rms, computeSNR, normalize_components
-from .signal_stats import (
+from muse_toolbox.utils.dsp.beamforming import Beamformer, calc_beam_pattern
+from muse_toolbox.utils.dsp.plotting import (
+    plot_coherence,
+    plot_phaseogram,
+    plot_spectrogram,
+)
+from muse_toolbox.utils.dsp.power import (
+    compute_power,
+    compute_rms,
+    computeSNR,
+    normalize_components,
+)
+from muse_toolbox.utils.dsp.signal_stats import (
     coherenceMatrix,
     gmsc,
     smoothCovarianceMatrix,
@@ -21,19 +31,19 @@ from .signal_stats import (
     wdo,
     windowedCovarianceMatrix,
 )
-from .transforms import (
+from muse_toolbox.utils.dsp.transforms import (
     Frequency_Weighting,
     STFTtransform,
     slice2frames,
 )
-from .vad_spp import (
+from muse_toolbox.utils.dsp.vad_spp import (
     gerkmannSPP_STFT,
     plot_vad_debug,
     vad_opt_fast_gen,
     vad_opt_original,
     vad_opt_slow,
 )
-from .whitening import (
+from muse_toolbox.utils.dsp.whitening import (
     covarianceSubtraction,
     covarianceWhitening,
     noise_subtraction,
@@ -60,6 +70,7 @@ __all__ = [
     "covarianceWhitening",
     "gerkmannSPP_STFT",
     "gmsc",
+    "loop_noise_equal_power",
     "noise_subtraction",
     "noise_whitening",
     "noise_whitening_4_BOP",

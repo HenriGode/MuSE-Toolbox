@@ -1,5 +1,6 @@
 import logging
 import os
+import random
 
 import anf_generator as anf
 import numpy as np
@@ -17,22 +18,100 @@ log = logging.getLogger(__name__)
 
 
 def convolve_clean2microphone(
-    clean: torch.Tensor, rirdata: torch.Tensor
+    clean: torch.Tensor,
+    rirdata: torch.Tensor,
+    truncate_to_clean: bool = False,
 ) -> torch.Tensor:
-    """
-    Convolves a clean audio signal with a Room Impulse Response (RIR).
+    """Convolves a clean audio signal with a Room Impulse Response (RIR).
 
     Args:
-        clean (torch.Tensor): The clean input signal.
-        rirdata (torch.Tensor): The Room Impulse Response data.
+        clean (torch.Tensor): The clean input signal of shape ``(..., L_clean)``.
+        rirdata (torch.Tensor): The Room Impulse Response tensor of shape ``(M, L_rir)``.
+        truncate_to_clean (bool, optional): If ``True``, truncates the convolved
+            output to ``clean.shape[-1]``. Defaults to ``False`` to preserve full
+            reverberation decay tails.
 
     Returns:
-        torch.Tensor: The convolved signal, truncated to the original clean signal's length.
+        torch.Tensor: Reverberant microphone signal with length ``L_clean + L_rir - 1``
+            when ``truncate_to_clean=False``, or ``L_clean`` otherwise.
     """
     log.debug("Convolving clean signal with RIR.")
-    return torchaudio_functional_fftconvolve_complex(clean, rirdata, mode="full")[
-        ..., : clean.shape[-1]
-    ]
+    full_conv = torchaudio_functional_fftconvolve_complex(clean, rirdata, mode="full")
+    if truncate_to_clean:
+        return full_conv[..., : clean.shape[-1]]
+    return full_conv
+
+
+def loop_noise_equal_power(
+    noise: torch.Tensor,
+    target_samples: int,
+    crossfade_samples: int = 8000,
+    start_offset: int | None = None,
+) -> torch.Tensor:
+    """Extends a finite multi-channel or mono noise tensor via equal-power looping.
+
+    Circularly shifts the input noise by a random or explicit ``start_offset`` and
+    tiles it to ``target_samples`` using cosine/sine equal-power crossfades across
+    every wrap seam so uncorrelated noise frames retain stationary power without
+    periodic envelope dropouts.
+
+    Args:
+        noise (torch.Tensor): Noise tensor of shape ``(C, L)`` or ``(L,)``.
+        target_samples (int): Desired output length in samples (must be > 0).
+        crossfade_samples (int, optional): Crossfade duration in samples across each
+            loop boundary (clamped to ``L // 4``). Defaults to ``8000`` (0.5 s at 16 kHz).
+        start_offset (int | None, optional): Circular start offset in ``[0, L - 1]``.
+            If ``None``, drawn uniformly at random. Defaults to ``None``.
+
+    Returns:
+        torch.Tensor: Extended noise tensor with trailing dimension ``target_samples``.
+
+    Raises:
+        ValueError: If ``target_samples <= 0`` or the input noise is empty.
+    """
+    if target_samples <= 0:
+        raise ValueError(f"target_samples must be > 0, got {target_samples}.")
+
+    squeeze_1d = noise.ndim == 1
+    sig = noise.unsqueeze(0) if squeeze_1d else noise
+    src_len = int(sig.shape[-1])
+    if src_len <= 0:
+        raise ValueError("Cannot loop an empty noise tensor.")
+
+    offset = (
+        int(start_offset) % src_len
+        if start_offset is not None
+        else (random.randint(0, src_len - 1) if src_len > 1 else 0)
+    )
+    rolled = torch.roll(sig, shifts=-offset, dims=-1) if offset != 0 else sig
+
+    if src_len >= target_samples:
+        out = rolled[..., :target_samples].contiguous()
+        return out.squeeze(0) if squeeze_1d else out
+
+    cf = max(0, min(int(crossfade_samples), src_len // 4))
+    if cf <= 1:
+        repeats = -(-target_samples // src_len)
+        out = rolled.repeat(1, repeats)[..., :target_samples].contiguous()
+        return out.squeeze(0) if squeeze_1d else out
+
+    theta = torch.linspace(
+        0.0,
+        0.5 * torch.pi,
+        cf,
+        device=rolled.device,
+        dtype=rolled.dtype,
+    )
+    w_out = torch.cos(theta).unsqueeze(0)
+    w_in = torch.sin(theta).unsqueeze(0)
+
+    out = rolled.clone()
+    while int(out.shape[-1]) < target_samples:
+        blended_seam = out[:, -cf:] * w_out + rolled[:, :cf] * w_in
+        out = torch.cat([out[:, :-cf], blended_seam, rolled[:, cf:]], dim=-1)
+
+    out = out[..., :target_samples].contiguous()
+    return out.squeeze(0) if squeeze_1d else out
 
 
 def convolve_white2microphone(
@@ -216,68 +295,92 @@ def simRIR_shoebox(
 
 
 def simRIR_shoebox_PRA(
-    room_dim: list,
+    room_dim: list[float],
     mic_positions: np.ndarray,
-    source_positions: np.ndarray,
+    source_positions: np.ndarray | list[list[float]],
     noise_positions: np.ndarray | None = None,
     noise_signal: np.ndarray | None = None,
     rt60: float = 0.3,
     fs: int = 16000,
+    ism_max_order: int = 3,
+    max_absorption: float = 0.98,
 ) -> torch.Tensor:
-    """
-    Simulate room impulse responses (RIRs) and diffuse noise in a shoebox room using PyRoomAcoustics.
+    """Simulate RIRs in a shoebox room using PyRoomAcoustics hybrid ISM + ray tracing.
 
-    Note: This version ignores the noise parameters and only returns the simulated RIRs. 
-    Use `simRIR_shoebox` if noise simulation is needed.
+    Computes wall energy absorption from Sabine's formula without modifying ``rt60``,
+    clamping absorption safely below ``max_absorption`` for dry/large rooms, and runs
+    low-order deterministic Image Source Method (early reflections) together with diffuse
+    ray tracing and air absorption for the late reverberation tail.
 
     Args:
-        room_dim (list): Dimensions of the room `[length, width, height]` in meters.
-        mic_positions (np.ndarray): 2D array of microphone positions, shape `(3, num_mics)`.
-        source_positions (np.ndarray): 2D array of source positions, shape `(num_sources, 3)`.
-        noise_positions (np.ndarray | None): (Ignored). Defaults to None.
-        noise_signal (np.ndarray | None): (Ignored). Defaults to None.
-        rt60 (float): RT60 to determine wall absorption coefficient using Sabines formula. Defaults to 0.3.
-        fs (int): Sampling frequency in Hz. Defaults to 16000.
+        room_dim (list[float]): Room dimensions ``[length, width, height]`` in meters.
+        mic_positions (np.ndarray): Microphone coordinates of shape ``(3, num_mics)``.
+        source_positions (np.ndarray | list[list[float]]): Source coordinates of shape
+            ``(num_sources, 3)``.
+        noise_positions (np.ndarray | None): (Ignored). Defaults to ``None``.
+        noise_signal (np.ndarray | None): (Ignored). Defaults to ``None``.
+        rt60 (float): Target reverberation time (RT60) in seconds. Defaults to ``0.3``.
+        fs (int): Sampling frequency in Hz. Defaults to ``16000``.
+        ism_max_order (int): Maximum image-source reflection order for early reflections.
+            Defaults to ``3``.
+        max_absorption (float): Upper clamp for wall energy absorption coefficient so
+            highly damped rooms do not trigger Sabine ValueErrors. Defaults to ``0.98``.
 
     Returns:
-        torch.Tensor: RIRs as a tensor with shape `(num_sources, num_mics, taps)`.
+        torch.Tensor: Simulated RIRs of shape ``(num_sources, num_mics, taps)`` in
+            ``torch.float32``.
     """
-    log.debug(f"Simulating RIRs using PRA in shoebox room (dim={room_dim}, rt60={rt60}).")
-    # 1.25 factor hack to sabines formular to better match experimental data
-    e_absorption, max_order = pra.inverse_sabine(rt60/1.25, room_dim)
+    _ = noise_positions, noise_signal
+    log.debug(
+        f"Simulating RIRs using PRA hybrid ISM (order={ism_max_order}) + RT "
+        f"in shoebox room (dim={room_dim}, rt60={rt60})."
+    )
+    try:
+        e_absorption, _ = pra.inverse_sabine(float(rt60), room_dim)
+        e_absorption = float(min(max(float(e_absorption), 1e-4), max_absorption))
+    except ValueError:
+        lx, ly, lz = float(room_dim[0]), float(room_dim[1]), float(room_dim[2])
+        vol = lx * ly * lz
+        surf = 2.0 * (lx * ly + lx * lz + ly * lz)
+        alpha_raw = 0.1611 * vol / max(surf * float(rt60), 1e-6)
+        e_absorption = float(min(max(alpha_raw, 1e-4), max_absorption))
 
-    # Create the shoebox-shaped room with Hybrid Model
+    # Create shoebox room with Hybrid Model (low-order ISM early + ray tracing late)
     room = pra.ShoeBox(
-        room_dim, 
-        fs=fs, 
-        max_order=max_order, # Low order for early reflections
+        room_dim,
+        fs=fs,
+        max_order=int(ism_max_order),
         materials=pra.Material(e_absorption),
         ray_tracing=True,
-        air_absorption=True
+        air_absorption=True,
     )
 
-    # Add the circular microphone array to the room
+    # Add microphone array and sources to the room
     room.add_microphone_array(pra.MicrophoneArray(mic_positions, fs))
-
-    # Add sources to the room
     for source_position in source_positions:
         room.add_source(source_position)
 
-    # Simulate room acoustics and compute room impulse responses (RIRs)
+    # Simulate room acoustics and compute RIRs
     room.image_source_model()
     room.ray_tracing()
     room.compute_rir()
 
-    rirs = torch.stack(
-        zeropad2fitdims(
-            [
-                torch.stack(
-                    zeropad2fitdims([torch.tensor(srcrir) for srcrir in micrir])
-                )
-                for micrir in room.rir  # type: ignore
-            ]
+    rirs = (
+        torch.stack(
+            zeropad2fitdims(
+                [
+                    torch.stack(
+                        zeropad2fitdims(
+                            [torch.as_tensor(srcrir, dtype=torch.float32) for srcrir in micrir]
+                        )
+                    )
+                    for micrir in room.rir  # type: ignore
+                ]
+            )
         )
-    ).swapaxes(0, 1)
+        .swapaxes(0, 1)
+        .to(dtype=torch.float32)
+    )
 
     return rirs
 

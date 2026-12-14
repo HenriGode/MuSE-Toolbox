@@ -11,6 +11,9 @@ from muse_toolbox.metrics.base_metric import BaseMetric
 log = logging.getLogger(__name__)
 
 
+_REVERB_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
+
+
 class AveragePrecision(BaseMetric):
     """Corpus-pooled multi-class Average Precision (AP) metric for source counting.
 
@@ -50,6 +53,27 @@ class AveragePrecision(BaseMetric):
         self.prob_chunks: list[torch.Tensor] = []
         self.target_chunks: list[torch.Tensor] = []
         self.num_mics_chunks: list[int | None] = []
+        self.reverb_cond_chunks: list[str | None] = []
+
+    @staticmethod
+    def _extract_chunk_reverb_condition(meta: dict[str, Any], idx: int) -> str | None:
+        """Extracts string ``reverb_condition`` for item ``idx`` if present."""
+        if not isinstance(meta, dict):
+            return None
+        val: Any = None
+        top_rev = meta.get("reverb_condition")
+        if isinstance(top_rev, list) and idx < len(top_rev):
+            val = top_rev[idx]
+        elif isinstance(top_rev, str):
+            val = top_rev
+        if val is None:
+            sp_list = meta.get("scenario_params")
+            if isinstance(sp_list, list) and idx < len(sp_list) and isinstance(sp_list[idx], dict):
+                val = sp_list[idx].get("reverb_condition")
+        if val is None:
+            return None
+        s_val = str(val).strip()
+        return None if s_val.lower() in {"", "none", "nan"} else s_val
 
     @staticmethod
     def _extract_chunk_num_mics(meta: dict[str, Any], idx: int) -> int | None:
@@ -108,6 +132,9 @@ class AveragePrecision(BaseMetric):
             self.prob_chunks.append(probs[:min_len])
             self.target_chunks.append(t_flat[:min_len])
             self.num_mics_chunks.append(self._extract_chunk_num_mics(meta, idx))
+            self.reverb_cond_chunks.append(
+                self._extract_chunk_reverb_condition(meta, idx)
+            )
 
     def _compute_ap_from_chunks(
         self,
@@ -261,6 +288,32 @@ class AveragePrecision(BaseMetric):
             out[nm] = {k: float(v.item()) for k, v in res.items()}
         return out
 
+    def compute_by_reverb_condition(self) -> dict[str, dict[str, float]]:
+        """Computes pooled AP metrics stratified by ``reverb_condition`` metadata.
+
+        Returns:
+            dict[str, dict[str, float]]: Ordered mapping ``{reverb_condition: metrics_dict}``.
+        """
+        grouped_probs: dict[str, list[torch.Tensor]] = {}
+        grouped_targets: dict[str, list[torch.Tensor]] = {}
+        for probs, targets, rev in zip(
+            self.prob_chunks, self.target_chunks, self.reverb_cond_chunks
+        ):
+            if not rev:
+                continue
+            grouped_probs.setdefault(rev, []).append(probs)
+            grouped_targets.setdefault(rev, []).append(targets)
+
+        out: dict[str, dict[str, float]] = {}
+        for rev in sorted(
+            grouped_probs.keys(), key=lambda x: (_REVERB_ORDER.get(x, 99), x)
+        ):
+            res = self._compute_ap_from_chunks(
+                grouped_probs[rev], grouped_targets[rev]
+            )
+            out[rev] = {k: float(v.item()) for k, v in res.items()}
+        return out
+
     def get_dataframe(self) -> pd.DataFrame | None:
         """Corpus-level AP does not produce a per-scenario row table.
 
@@ -275,3 +328,4 @@ class AveragePrecision(BaseMetric):
         self.prob_chunks = []
         self.target_chunks = []
         self.num_mics_chunks = []
+        self.reverb_cond_chunks = []

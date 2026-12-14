@@ -43,7 +43,7 @@ from muse_toolbox.utils.system import (
 from muse_toolbox.utils.dsp import (
     Beamformer, calc_beam_pattern,
     Frequency_Weighting, STFTtransform, slice2frames,
-    calculate_t60, circularPositions, convolve_clean2microphone, convolve_white2microphone, rir2rtf, save_rirNoise2wav, simDiffuseNoise, simDiffuseNoiseANF, simRIR_shoebox, simRIR_shoebox_PRA,
+    calculate_t60, circularPositions, convolve_clean2microphone, convolve_white2microphone, loop_noise_equal_power, rir2rtf, save_rirNoise2wav, simDiffuseNoise, simDiffuseNoiseANF, simRIR_shoebox, simRIR_shoebox_PRA,
     coherenceMatrix, gmsc, smoothCovarianceMatrix, smoothCovarianceMatrix_conv, wdo, windowedCovarianceMatrix,
     computeSNR, compute_power, compute_rms, normalize_components,
     covarianceSubtraction, covarianceWhitening, noise_subtraction, noise_whitening, noise_whitening_4_BOP, noise_whitening_noncholesky, noise_whitening_robust,
@@ -109,6 +109,7 @@ __all__ = [
     "is_positive_semi_definite_h",
     "is_symmetric",
     "load_audio",
+    "loop_noise_equal_power",
     "make2covariance_matrix",
     "make2covariance_matrix_rel_lower_bound",
     "make_positive_definite_h",

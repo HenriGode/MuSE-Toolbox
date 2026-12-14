@@ -51,6 +51,10 @@ class META2DF(BaseMetric):
             "sirs",
             "room_dims",
             "rt60",
+            "measured_rt60_s",
+            "reverb_condition",
+            "microphone_array",
+            "noise_type",
             "mic_array",
             "mic_pos",
             "source_positions",
@@ -87,6 +91,8 @@ class META2DF(BaseMetric):
         rec_ids = meta.get("recording_id", [])
         top_num_mics = meta.get("num_mics", [])
         top_mic_indices = meta.get("mic_indices", [])
+        top_mic_arrays = meta.get("microphone_array", [])
+        top_reverb_conds = meta.get("reverb_condition", [])
         scenario_id_list = meta.get("scenario_id", [])
 
         for bidx in range(len(preds)):
@@ -106,6 +112,10 @@ class META2DF(BaseMetric):
                         val = top_num_mics[bidx]
                     elif val is None and key == "mic_indices" and bidx < len(top_mic_indices):
                         val = top_mic_indices[bidx]
+                    elif val is None and key == "microphone_array" and bidx < len(top_mic_arrays):
+                        val = top_mic_arrays[bidx]
+                    elif val is None and key == "reverb_condition" and bidx < len(top_reverb_conds):
+                        val = top_reverb_conds[bidx]
                 if hasattr(val, "tolist"):
                     val = val.tolist()
                 getattr(self, state_key).append(val)

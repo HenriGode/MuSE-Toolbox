@@ -1,31 +1,29 @@
 # configs/dataset/brudex.yaml
-# Tier 3 configuration specific to the BRUDEX dataset.
+# Canonical 6-channel BRUDEX dataset (always renders all 6 BTE + In-Ear microphones: BTE_IE = [0, 1, 2, 3, 4, 5]).
 
 defaults:
   - base_simulated_dataset
 
 _target_: muse_toolbox.data.BrudexDataModule
-id: "J3_BXLS_test"
+id: "J3_BRUDEX_6ch"
+precomputed_id: null
+
+# Optional runtime reverberation split filters (null uses all precomputed conditions)
+allowed_reverb_conditions: null
+train_reverb_conditions: null
+val_reverb_conditions: null
+test_reverb_conditions: null
 
 # Specific physical acoustic parameters for BRUDEX
 brudex_config:
   _target_: muse_toolbox.data.BrudexConfig
-  reverb_conditions: ["low"]
-  microphone_arrays: [
-    "BTE_IE",
-    "BTE",
-    "BTE_front",
-    "BTE_rear",
-    "BTE_front_IE",
-    "BTE_rear_IE",
-    "BTE_left_IE_right",
-    "BTE_right_IE_left",
-    ]
-  noise_types: 
+  reverb_conditions: ["low", "medium", "high"]
+  microphone_arrays: ["BTE_IE"]
+  noise_types:
     - ["babble", "white"]
     - ["babble"]
     - ["cafeteria"]
-  doas: 
+  doas:
     - [-150, -120, -90, -30, 60, 90, 150, 180]
     - [-150, -120, -90, -30, 60, 90, 150, 180]
     - [0, 30, -60, 120]

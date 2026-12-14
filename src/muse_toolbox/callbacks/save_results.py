@@ -237,6 +237,89 @@ def _build_collection_num_mics_rows(
     return rows
 
 
+def _build_collection_reverb_condition_rows(
+    collection: MetricCollection,
+    ds_df: pd.DataFrame | None,
+    dataset_name: str,
+) -> list[dict[str, Any]]:
+    """Computes per-``reverb_condition`` stratified summary rows when > 1 conditions exist.
+
+    Args:
+        collection (MetricCollection): Evaluated metrics for one dataset.
+        ds_df (pd.DataFrame | None): Per-chunk DataFrame containing optional
+            ``reverb_condition`` and ``num_frames`` columns.
+        dataset_name (str): Dataset label for the ``dataset`` column.
+
+    Returns:
+        list[dict[str, Any]]: Sorted summary rows keyed by
+            ``(dataset, reverb_condition)``, or empty list if ``<= 1`` conditions exist.
+    """
+    ap_by_rev: dict[str, dict[str, float]] = {}
+    ef1_by_rev: dict[str, dict[str, float]] = {}
+    for metric in collection.values():
+        if hasattr(metric, "compute_by_reverb_condition"):
+            res = metric.compute_by_reverb_condition()
+            if isinstance(res, dict):
+                if any("AP_" in k or k == "mAP" for v in res.values() for k in v):
+                    ap_by_rev.update(res)
+                if any("F1score_" in k for v in res.values() for k in v):
+                    ef1_by_rev.update(res)
+
+    df_by_rev: dict[str, dict[str, Any]] = {}
+    if ds_df is not None and not ds_df.empty and "reverb_condition" in ds_df.columns:
+        valid_df = ds_df.dropna(subset=["reverb_condition"]).copy()
+        valid_df["reverb_cond_str"] = valid_df["reverb_condition"].astype(str).str.strip()
+        valid_df = valid_df[
+            ~valid_df["reverb_cond_str"].str.lower().isin({"", "none", "nan"})
+        ]
+        if not valid_df.empty:
+            for rev, group in valid_df.groupby("reverb_cond_str"):
+                rev_str = str(rev)
+                row_stats: dict[str, Any] = {}
+                if "recording_id" in group.columns:
+                    row_stats["num_recordings"] = int(
+                        group["recording_id"].dropna().nunique()
+                    )
+                if "num_frames" in group.columns:
+                    weights = group["num_frames"].fillna(0.0).astype(float)
+                    total_frames = float(weights.sum())
+                    row_stats["num_frames"] = int(total_frames)
+                    for col in ("Accuracy", "MAE", "MSE"):
+                        if col in group.columns:
+                            vals = group[col].astype(float)
+                            if total_frames > 0.0:
+                                row_stats[col] = float(
+                                    (vals * weights).sum() / total_frames
+                                )
+                            else:
+                                row_stats[col] = float(vals.mean())
+                else:
+                    for col in ("Accuracy", "MAE", "MSE"):
+                        if col in group.columns:
+                            row_stats[col] = float(group[col].astype(float).mean())
+                df_by_rev[rev_str] = row_stats
+
+    rev_order = {"low": 0, "medium": 1, "high": 2}
+    all_rev_values = sorted(
+        set(ap_by_rev.keys()) | set(ef1_by_rev.keys()) | set(df_by_rev.keys()),
+        key=lambda x: (rev_order.get(x, 99), x),
+    )
+    if len(all_rev_values) <= 1:
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for rev in all_rev_values:
+        row: dict[str, Any] = {"dataset": dataset_name, "reverb_condition": rev}
+        if rev in df_by_rev:
+            row.update(df_by_rev[rev])
+        if rev in ap_by_rev:
+            row.update(ap_by_rev[rev])
+        if rev in ef1_by_rev:
+            row.update(ef1_by_rev[rev])
+        rows.append(row)
+    return rows
+
+
 def _write_single_confusion_matrix(
     cm_tensor: torch.Tensor,
     out_dir: str,
@@ -766,7 +849,7 @@ class SaveTestResultsCallback(Callback):
                     description="validation metric results",
                 )
 
-                # 2. Stratified per-num_mics CSV (val_metrics_by_num_mics.csv)
+                # 2. Stratified per-num_mics and optional per-reverb CSVs
                 nm_rows = _build_collection_num_mics_rows(
                     val_collection, val_df, val_ds_name
                 )
@@ -776,6 +859,17 @@ class SaveTestResultsCallback(Callback):
                         os.path.join(out_dir, "val_metrics_by_num_mics.csv"),
                         overwrite=self.overwrite_existing_results,
                         description="num_mics-stratified validation metrics",
+                    )
+
+                rev_rows = _build_collection_reverb_condition_rows(
+                    val_collection, val_df, val_ds_name
+                )
+                if rev_rows:
+                    _write_df_csv(
+                        pd.DataFrame(rev_rows),
+                        os.path.join(out_dir, "val_metrics_by_reverb_condition.csv"),
+                        overwrite=self.overwrite_existing_results,
+                        description="reverb_condition-stratified validation metrics",
                     )
 
             # 3. Event & detection-delay CSVs (val_events.csv and val_events_exact.csv)
@@ -1169,6 +1263,34 @@ class SaveTestResultsCallback(Callback):
                 os.path.join(out_dir, "test_metrics_by_num_mics.csv"),
                 overwrite=self.overwrite_existing_results,
                 description="num_mics-stratified test metrics",
+            )
+
+        # 5b. Save stratified per-reverb_condition CSV when > 1 reverb conditions exist
+        rev_cond_rows: list[dict[str, Any]] = []
+        if model.test_metric_collections:
+            for ds_name, collection in model.test_metric_collections.items():
+                ds_sub_df = (
+                    combined_df[combined_df["dataset"] == ds_name]
+                    if "dataset" in combined_df.columns
+                    else combined_df
+                )
+                rev_cond_rows.extend(
+                    _build_collection_reverb_condition_rows(
+                        collection, ds_sub_df, ds_name
+                    )
+                )
+        else:
+            rev_cond_rows.extend(
+                _build_collection_reverb_condition_rows(
+                    model.metric_collections["test"], combined_df, "default"
+                )
+            )
+        if rev_cond_rows:
+            _write_df_csv(
+                pd.DataFrame(rev_cond_rows),
+                os.path.join(out_dir, "test_metrics_by_reverb_condition.csv"),
+                overwrite=self.overwrite_existing_results,
+                description="reverb_condition-stratified test metrics",
             )
 
         # 6. Save combined per-scenario CSV

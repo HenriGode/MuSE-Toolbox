@@ -32,3 +32,5 @@ generation_config:
   neglect_silence4oracle_sa: 1.0
   fix_seglen: False
   save_signal_components: False # We do not store signals components as we want to save disk space and do not need them for the source counting task
+  compute_oracle_rtfs: False # Skip 100s white-noise RTF eigendecomposition for source counting
+  save_rirs: False # Omit raw RIR tensors from *_meta.pt (measured_rt60_s is stored in scenario_params)

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 import logging
 import os
 from pathlib import Path
@@ -81,6 +82,96 @@ def _build_brudex_channel_coords_m() -> np.ndarray:
 
 
 BRUDEX_CHANNEL_COORDS_M: np.ndarray = _build_brudex_channel_coords_m()
+
+BRUDEX_INDICES_TO_ARRAY_NAME: dict[tuple[int, ...], str] = {
+    tuple(int(c) for c in indices): name
+    for name, indices in MICROPHONE_CHANNEL_MAPPING.items()
+}
+
+BRUDEX_PREDEFINED_SUBARRAYS: tuple[str, ...] = (
+    "BTE_IE",
+    "BTE",
+    "BTE_front_IE",
+    "BTE_rear_IE",
+    "BTE_left_IE_right",
+    "BTE_right_IE_left",
+    "BTE_front",
+    "BTE_rear",
+    "IE",
+)
+
+
+def resolve_brudex_array_name(channel_indices: Sequence[int]) -> str:
+    """Resolves a sequence of physical BRUDEX channel IDs to a canonical array name.
+
+    Matches both exact order and sorted physical channel indices against
+    ``MICROPHONE_CHANNEL_MAPPING``, falling back to ``"custom_<id1>-<id2>..."``
+    for arbitrary non-standard channel combinations.
+
+    Args:
+        channel_indices (Sequence[int]): Physical BRUDEX channel indices (0..5 or 0..41).
+
+    Returns:
+        str: Canonical array identifier (e.g., ``"IE"``, ``"BTE_front"``, or
+            ``"custom_0-3-5"``).
+
+    Raises:
+        ValueError: If ``channel_indices`` is empty.
+    """
+    key = tuple(int(i) for i in channel_indices)
+    if not key:
+        raise ValueError("channel_indices cannot be empty.")
+    if key in BRUDEX_INDICES_TO_ARRAY_NAME:
+        return BRUDEX_INDICES_TO_ARRAY_NAME[key]
+    sorted_key = tuple(sorted(key))
+    if sorted_key in BRUDEX_INDICES_TO_ARRAY_NAME:
+        return BRUDEX_INDICES_TO_ARRAY_NAME[sorted_key]
+    return "custom_" + "-".join(str(i) for i in key)
+
+
+def resolve_brudex_subarray_local_indices(
+    target_array: str, base_array: str = "BTE_IE"
+) -> list[int]:
+    """Resolves local channel slice indices for ``target_array`` inside ``base_array``.
+
+    Args:
+        target_array (str): Target sub-array key in ``MICROPHONE_CHANNEL_MAPPING``.
+        base_array (str, optional): Stored base array key in ``MICROPHONE_CHANNEL_MAPPING``.
+            Defaults to ``"BTE_IE"``.
+
+    Returns:
+        list[int]: Local 0-based channel indices slicing ``base_array`` into ``target_array``.
+
+    Raises:
+        KeyError: If either ``target_array`` or ``base_array`` is unknown.
+        ValueError: If ``target_array`` contains channels not present in ``base_array``.
+    """
+    if target_array not in MICROPHONE_CHANNEL_MAPPING:
+        raise KeyError(
+            f"Unknown BRUDEX target_array '{target_array}'. "
+            f"Valid options: {sorted(MICROPHONE_CHANNEL_MAPPING.keys())}"
+        )
+    if base_array not in MICROPHONE_CHANNEL_MAPPING:
+        raise KeyError(
+            f"Unknown BRUDEX base_array '{base_array}'. "
+            f"Valid options: {sorted(MICROPHONE_CHANNEL_MAPPING.keys())}"
+        )
+    base_pos = {
+        int(phys_ch): local_idx
+        for local_idx, phys_ch in enumerate(MICROPHONE_CHANNEL_MAPPING[base_array])
+    }
+    missing = [
+        int(phys_ch)
+        for phys_ch in MICROPHONE_CHANNEL_MAPPING[target_array]
+        if int(phys_ch) not in base_pos
+    ]
+    if missing:
+        raise ValueError(
+            f"BRUDEX target_array '{target_array}' requires physical channels {missing} "
+            f"which are not present in base_array '{base_array}' "
+            f"({MICROPHONE_CHANNEL_MAPPING[base_array]})."
+        )
+    return [base_pos[int(phys_ch)] for phys_ch in MICROPHONE_CHANNEL_MAPPING[target_array]]
 
 
 def get_brudex_mic_pos(microphone_array: str) -> np.ndarray:
@@ -247,7 +338,12 @@ class BrudexNoiseDB(BaseNoiseDB):
             sampling_frequency=self.sampling_frequency,
             file_type="noise",
         )
-        return torch.load(noise_path, map_location="cpu")
+        noise = torch.load(noise_path, map_location="cpu")
+        # Trim the 100 ms BRUDEX hardware fade-in ramp before stationary looping/slicing
+        trim_samples = int(round(0.10 * self.sampling_frequency))
+        if noise.ndim == 2 and trim_samples > 0 and noise.shape[1] > trim_samples * 4:
+            noise = noise[:, trim_samples:].contiguous()
+        return noise
 
 
 class BrudexDatabase:

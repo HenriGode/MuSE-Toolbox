@@ -1,22 +1,24 @@
-import torch
-import numpy as np
-import random
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import TypedDict, Unpack, Any
 import logging
+from pathlib import Path
+import random
+from typing import Any, TypedDict, Unpack
 
 from muse_toolbox.data.datamodules.base_datamodule import BaseDataModule
+import numpy as np
+import torch
 from muse_toolbox.data.databases.base_DBs import BaseDB, BaseRIRsDB, BaseNoiseDB, BaseSourceDB
 from muse_toolbox.data.simulation.base_scenario_generator import BaseScenarioGenerator, ScenarioGenerationConfig
 from muse_toolbox.data.simulation.microphone_array import MicrophoneArray
 import muse_toolbox.data.databases as all_dbs
 from muse_toolbox.utils import (
     STFTtransform,
-    simRIR_shoebox_PRA,
-    simDiffuseNoiseANF,
-    sample_parameter,
     load_audio,
+    loop_noise_equal_power,
+    sample_parameter,
+    simDiffuseNoiseANF,
+    simRIR_shoebox_PRA,
 )
 
 log = logging.getLogger(__name__)
@@ -111,7 +113,6 @@ class PraRIRsDB(BaseRIRsDB):
 
     def get_rir(self, **kwargs: Unpack[PraRirKwargs]) -> torch.Tensor:
         """Generates a single RIR tensor based on the provided parameters."""
-        # pyroomacoustics expects a list of source positions
         rir = simRIR_shoebox_PRA(
             room_dim=kwargs["room_dims"],
             mic_positions=kwargs["mic_pos"],
@@ -119,8 +120,31 @@ class PraRIRsDB(BaseRIRsDB):
             rt60=kwargs["rt60"],
             fs=self.fs,
         )
-        # Squeeze the source dimension as we generate one source at a time
         return rir.squeeze(0)
+
+    def get_scenario_rirs(self, scenario_params: dict[str, Any]) -> dict[str, torch.Tensor]:
+        """Simulates RIRs for all sources in a scenario in one batched ShoeBox call.
+
+        Args:
+            scenario_params (dict[str, Any]): Scenario parameter dictionary containing
+                ``room_dims``, ``mic_pos``, ``rt60``, and ``sources``.
+
+        Returns:
+            dict[str, torch.Tensor]: Mapping from ``source["id"]`` to RIR tensor
+                of shape ``(M, taps)``.
+        """
+        sources = scenario_params.get("sources", [])
+        if not sources:
+            return {}
+        source_positions = [s["source_pos"] for s in sources]
+        rirs_batch = simRIR_shoebox_PRA(
+            room_dim=scenario_params["room_dims"],
+            mic_positions=scenario_params["mic_pos"],
+            source_positions=source_positions,
+            rt60=scenario_params["rt60"],
+            fs=self.fs,
+        )
+        return {str(s["id"]): rirs_batch[idx] for idx, s in enumerate(sources)}
 
 
 class AnfNoiseDB(BaseNoiseDB):
@@ -147,41 +171,73 @@ class AnfNoiseDB(BaseNoiseDB):
         pass
 
     def get_noise(self, **kwargs: Unpack[AnfNoiseKwargs]) -> torch.Tensor:
-        """Generates a diffuse noise tensor based on the room parameters."""
-        num_mics = np.array(kwargs["mic_pos"]).shape[1]
-        signal_len = kwargs["signal_length"]
-        signal_len_samples = int(signal_len * self.fs)
-        required_len = signal_len_samples * num_mics
+        """Generates spatially coherent diffuse noise from an STFT-modulated DEMAND clip.
 
-        # --- Step 1: Get a noise file from the source DB ---
+        Draws one random ``signal_length``-second mono reference segment from DEMAND,
+        computes its time-varying STFT magnitude envelope ``M_ref(f, t)``, modulates ``M``
+        mutually independent unit-RMS white Gaussian noise STFTs ``W_m(f, t)``,
+        reconstructs ``M`` uncorrelated inputs via ISTFT, and passes them into
+        ``simDiffuseNoiseANF``.
+
+        Args:
+            **kwargs (Unpack[AnfNoiseKwargs]): Scenario geometry, duration, and noise path.
+
+        Returns:
+            torch.Tensor: Diffuse noise tensor of shape ``(num_mics, signal_len_samples)``.
+        """
+        mic_pos_arr = np.asarray(kwargs["mic_pos"])
+        num_mics = int(mic_pos_arr.shape[1])
+        signal_len = kwargs["signal_length"]
+        signal_len_samples = int(round(signal_len * self.fs))
         noise_file_path = kwargs["noise_file_path"]
 
-        # --- Step 2: Load the audio file using torchcodec ---
         noise_signal, _ = load_audio(noise_file_path, sampling_frequency=self.fs)
+        noise_mono = noise_signal[:1].to(dtype=torch.float32)
 
-        # --- Step 3: Prepare uncorrelated signals ---
-        # Ensure the loaded noise signal is long enough
-        if noise_signal.shape[1] < required_len:
-            # If not long enough, repeat the signal
-            repeats = -(-required_len // noise_signal.shape[1])  # Ceiling division
-            noise_signal = noise_signal.repeat(1, repeats)
+        if int(noise_mono.shape[1]) >= signal_len_samples:
+            max_start = int(noise_mono.shape[1]) - signal_len_samples
+            start_idx = random.randint(0, max_start) if max_start > 0 else 0
+            x_ref = noise_mono[0, start_idx : start_idx + signal_len_samples]
+        else:
+            x_ref = loop_noise_equal_power(
+                noise_mono,
+                target_samples=signal_len_samples,
+                crossfade_samples=int(round(0.5 * self.fs)),
+            )[0]
 
-        # Create a set of uncorrelated input signals by taking a random chunk
-        start_idx = random.randint(0, noise_signal.shape[1] - required_len)
-        uncorrelated_signals = (
-            noise_signal[0, start_idx : start_idx + required_len]
-            .reshape(num_mics, signal_len_samples)
-            .numpy()
+        n_fft = 512
+        hop = 128
+        win = torch.hann_window(n_fft, dtype=torch.float32, device=x_ref.device)
+        x_stft = torch.stft(
+            x_ref, n_fft=n_fft, hop_length=hop, window=win, return_complex=True
         )
+        mag_ref = torch.abs(x_stft)
 
-        # --- Step 4: Generate the spatially coherent noise ---
-        diffuse_noise = simDiffuseNoiseANF(
-            mic_positions=np.array(kwargs["mic_pos"]).T,  # Expects (M, 3)
-            input_signals=uncorrelated_signals,
+        white = torch.randn(
+            (num_mics, signal_len_samples), dtype=torch.float32, device=x_ref.device
+        )
+        w_stft = torch.stft(
+            white, n_fft=n_fft, hop_length=hop, window=win, return_complex=True
+        )
+        w_rms = torch.sqrt(torch.mean(torch.abs(w_stft).pow(2), dim=-1, keepdim=True)) + 1e-12
+        w_unit = w_stft / w_rms
+        u_stft = mag_ref.unsqueeze(0) * w_unit
+        u_time = torch.istft(
+            u_stft,
+            n_fft=n_fft,
+            hop_length=hop,
+            window=win,
+            length=signal_len_samples,
+        ).to(dtype=torch.float32)
+
+        if num_mics <= 1:
+            return u_time
+
+        return simDiffuseNoiseANF(
+            mic_positions=mic_pos_arr.T,
+            input_signals=u_time.cpu().numpy(),
             fs=self.fs,
         )
-
-        return diffuse_noise
 
     # --- Step 4: Implement the Scenario Generator ---
 
@@ -283,7 +339,7 @@ class PraAnfScenarioGeneratorDataset(BaseScenarioGenerator):
         # Sample other generic parameters
         num_sources = sample_parameter(self.config.max_sources)
         # Ensure we don't request more sources than available speakers
-        num_sources = min(num_sources, len(self.all_clips))
+        num_sources = min(num_sources, self.num_available_speakers)
 
         min_dist = self.pra_anf_config.sources_min_distance
         min_doa_deg = self.pra_anf_config.min_doa_between_sources
@@ -394,36 +450,25 @@ class PraAnfScenarioGeneratorDataset(BaseScenarioGenerator):
         }
 
     def _get_sources_for_scenario(self, scenario_params: dict[str, Any]) -> list[dict[str, Any]]:
-        """
-        Selects clean speech clips and assigns them to the sampled spatial positions.
+        """Selects clean speech streams/clips and assigns them to sampled spatial positions.
 
         Args:
             scenario_params (dict[str, Any]): The sampled scenario parameters.
 
         Returns:
-            list[dict[str, Any]]: A list of dictionaries describing each source 
-                (id, file paths, and 3D spatial position).
+            list[dict[str, Any]]: Dictionaries describing each source (id, stream/clip
+                metadata, and 3D spatial position).
         """
         num_sources = scenario_params["num_sources"]
+        entries = self._sample_unique_speaker_entries(num_sources)
 
-        # Ensure we don't try to sample more unique speakers than available
-        num_speakers = len(self.all_clips)
-        speaker_ids = sample_parameter(
-            list(self.all_clips.keys()), min(num_sources, num_speakers)
-        )
-        # If num_sources > num_speakers, reuse speakers
-        while len(speaker_ids) < num_sources:
-            speaker_ids.append(random.choice(list(self.all_clips.keys())))
-
-        speech_clips = [random.choice(self.all_clips[spk_id]) for spk_id in speaker_ids]
-
-        sources = []
-        for i, clip_paths in enumerate(speech_clips):
-            source_id = f"{Path(clip_paths[0]).stem}_pos{i}"
+        sources: list[dict[str, Any]] = []
+        for i, entry in enumerate(entries):
+            source_id = f"src{i}_{entry['speaker_key']}_pos{i}"
             sources.append(
                 {
+                    **entry,
                     "id": source_id,
-                    "clean_speech_paths": clip_paths,
                     "source_pos": scenario_params["source_positions"][i],
                 }
             )
@@ -459,6 +504,7 @@ class PraAnfDataModule(BaseDataModule):
         eval_min_context_s: float | None = None,
         precomputed_id: str | None = None,
         mic_count_probs: dict[int, float] | None = None,
+        named_mic_arrays: Sequence[str] | Mapping[str, Any] | None = None,
         single_channel_expansion: bool | None = None,
         **kwargs: Any,
     ):
@@ -510,6 +556,7 @@ class PraAnfDataModule(BaseDataModule):
             augmentation=augmentation,
             precomputed_id=precomputed_id,
             mic_count_probs=mic_count_probs,
+            named_mic_arrays=named_mic_arrays,
             single_channel_expansion=single_channel_expansion,
             **kwargs,
         )

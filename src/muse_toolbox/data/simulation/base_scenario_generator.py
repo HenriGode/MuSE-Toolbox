@@ -1,4 +1,5 @@
 import logging
+import math
 import random
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -6,23 +7,25 @@ from dataclasses import dataclass
 from typing import Any
 
 import lightning as pl
+import numpy as np
 import torch
 import torchaudio
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
 from muse_toolbox.data.databases.base_DBs import BaseNoiseDB, BaseRIRsDB, BaseSourceDB
-from muse_toolbox.utils import calculate_t60
-from .scenario_generation import identify_segments
+from muse_toolbox.data.simulation.scenario_generation import identify_segments
 from muse_toolbox.utils import (
     STFTtransform,
+    calculate_t60,
     convolve_clean2microphone,
     db2amp,
     load_audio,
+    loop_noise_equal_power,
     move2device,
     normalize_components,
-    sample_parameter,
     rir2rtf,
+    sample_parameter,
     vad_opt_fast_gen,
 )
 
@@ -48,6 +51,8 @@ class ScenarioGenerationConfig:
     vad_threshold2define_oracle: float
     vad_threshold2select_clean_speech: float
     save_signal_components: bool = True
+    compute_oracle_rtfs: bool = True
+    save_rirs: bool = True
 
 
 
@@ -111,13 +116,79 @@ class BaseScenarioGenerator(Dataset, ABC):
             pl.seed_everything(self.seed, workers=True)
 
         split_name = self._get_split_name()
-        self.all_clips = defaultdict(list)
+        self.all_clips: dict[str, list[Any]] = defaultdict(list)
+        self.speaker_stream_registry: dict[str, dict[str, Any]] = {}
         for db_name, db_manager in self.source_dbs.items():
-            clips = db_manager.get_speaker_clips(split_name)
-            for speaker_id, speaker_clips in clips.items():
-                self.all_clips[f"{db_name}_{speaker_id}"].extend(speaker_clips)
+            if getattr(db_manager, "supports_continuous_speaker_stream", False):
+                stream_lengths = db_manager.get_speaker_stream_lengths(split_name)
+                for speaker_id, total_frames in stream_lengths.items():
+                    spk_key = f"{db_name}_{speaker_id}"
+                    self.speaker_stream_registry[spk_key] = {
+                        "db_name": db_name,
+                        "speaker_id": speaker_id,
+                        "split": split_name,
+                        "total_frames": int(total_frames),
+                    }
+            else:
+                clips = db_manager.get_speaker_clips(split_name)
+                for speaker_id, speaker_clips in clips.items():
+                    self.all_clips[f"{db_name}_{speaker_id}"].extend(speaker_clips)
 
+        self.available_speaker_keys: list[str] = sorted(
+            set(self.speaker_stream_registry.keys()) | set(self.all_clips.keys())
+        )
         self.scenarios = self._construct_dataset()
+
+    @property
+    def num_available_speakers(self) -> int:
+        """Returns the number of unique speakers available for the generator's split."""
+        return len(self.available_speaker_keys)
+
+    def _sample_unique_speaker_entries(self, num_sources: int) -> list[dict[str, Any]]:
+        """Samples unique speakers strictly within split and assigns random stream starts.
+
+        Args:
+            num_sources (int): Number of source speakers to assign.
+
+        Returns:
+            list[dict[str, Any]]: Speaker descriptors containing either continuous-stream
+                metadata (``db_name``, ``speaker_id``, ``split``, ``start_frame``) or
+                legacy ``clean_speech_paths``.
+        """
+        n_avail = len(self.available_speaker_keys)
+        if n_avail == 0 or num_sources <= 0:
+            return []
+
+        k_unique = min(num_sources, n_avail)
+        chosen_keys = random.sample(self.available_speaker_keys, k_unique)
+        while len(chosen_keys) < num_sources:
+            chosen_keys.append(random.choice(self.available_speaker_keys))
+
+        entries: list[dict[str, Any]] = []
+        for spk_key in chosen_keys:
+            if spk_key in self.speaker_stream_registry:
+                reg = self.speaker_stream_registry[spk_key]
+                total_frames = int(reg["total_frames"])
+                start_frame = (
+                    random.randint(0, total_frames - 1) if total_frames > 1 else 0
+                )
+                entries.append(
+                    {
+                        "speaker_key": spk_key,
+                        "db_name": reg["db_name"],
+                        "speaker_id": reg["speaker_id"],
+                        "split": reg["split"],
+                        "start_frame": start_frame,
+                    }
+                )
+            else:
+                entries.append(
+                    {
+                        "speaker_key": spk_key,
+                        "clean_speech_paths": random.choice(self.all_clips[spk_key]),
+                    }
+                )
+        return entries
 
     # --- Abstract Hooks for Subclasses ---
 
@@ -194,6 +265,7 @@ class BaseScenarioGenerator(Dataset, ABC):
             scenario_params["sources"] = sources
             scenario_params["transform"] = self.transform
             scenario_params["generator_id"] = self.id
+            scenario_params["scenario_seed"] = random.randint(0, 2**31 - 1)
             scenarios.append(scenario_params)
             
         return scenarios
@@ -365,28 +437,115 @@ class BaseScenarioGenerator(Dataset, ABC):
                     source_info, required_samples[source_id]
                 )
 
-        rirs = {}
+        rirs: dict[str, torch.Tensor] = {}
         if self.rir_db:
-            for source_info in scenario_params["sources"]:
-                rirs[source_info["id"]] = self.rir_db.get_rir(
-                    **scenario_params, **source_info
-                ).to(self.acc_device)
+            raw_rirs = self.rir_db.get_scenario_rirs(scenario_params)
+            rirs = {
+                src_id: rir.to(self.acc_device) for src_id, rir in raw_rirs.items()
+            }
 
         noise = None
         if self.noise_db:
             raw_noise = self.noise_db.get_noise(**scenario_params).to(self.acc_device)
-            target_samples = int(scenario_params["signal_length"] * self.sampling_frequency)
-            if raw_noise.shape[1] >= target_samples:
-                start_sample = random.randint(0, raw_noise.shape[1] - target_samples)
-                noise = raw_noise[:, start_sample : start_sample + target_samples]
+            target_samples = int(round(scenario_params["signal_length"] * self.sampling_frequency))
+            if int(raw_noise.shape[1]) >= target_samples:
+                max_start = int(raw_noise.shape[1]) - target_samples
+                start_sample = random.randint(0, max_start) if max_start > 0 else 0
+                noise = raw_noise[:, start_sample : start_sample + target_samples].contiguous()
             else:
-                repeats = (target_samples // raw_noise.shape[1]) + 1
-                noise = raw_noise.repeat(1, repeats)[:, :target_samples]
+                noise = loop_noise_equal_power(
+                    raw_noise,
+                    target_samples=target_samples,
+                    crossfade_samples=int(round(0.5 * self.sampling_frequency)),
+                )
             del raw_noise
 
         torch.cuda.empty_cache()
 
         return clean_speeches, rirs, noise, activity_samples
+
+    def _compute_clean_direct_path_vad(
+        self,
+        dry_timeline: torch.Tensor,
+        scheduled_mask: torch.Tensor,
+        rir: torch.Tensor,
+    ) -> torch.Tensor:
+        """Computes sample-level oracle VAD on the full-timeline anechoic clean signal.
+
+        Applies 80 Hz highpass filtering, normalizes energy by the 99.9th amplitude
+        percentile computed strictly over scheduled active speech (preventing sparsity
+        quantile collapse), applies ``neglect_silence4oracle_sa`` morphological closing
+        after placing all turns onto the full timeline, and shifts the mask forward by
+        the mean direct-path RIR propagation delay across microphones.
+
+        Args:
+            dry_timeline (torch.Tensor): 1D anechoic speech timeline ``(total_samples,)``.
+            scheduled_mask (torch.Tensor): Boolean mask of scheduled active samples
+                ``(total_samples,)``.
+            rir (torch.Tensor): Multi-channel RIR tensor ``(M, L_rir)``.
+
+        Returns:
+            torch.Tensor: Direct-path-aligned boolean oracle VAD ``(total_samples,)``.
+        """
+        total_samples = int(dry_timeline.shape[0])
+        if not bool(torch.any(scheduled_mask)):
+            return torch.zeros(total_samples, dtype=torch.bool, device=dry_timeline.device)
+
+        hp_dry = torchaudio.functional.highpass_biquad(
+            dry_timeline.unsqueeze(0).float(),
+            int(self.sampling_frequency),
+            80.0,
+        ).squeeze(0)
+
+        active_abs = torch.abs(hp_dry[scheduled_mask])
+        if int(active_abs.numel()) == 0:
+            return torch.zeros(total_samples, dtype=torch.bool, device=dry_timeline.device)
+
+        # Keep quantile below PyTorch's 2^24 element limit for very long signals
+        max_q_elems = 16_000_000
+        if int(active_abs.numel()) > max_q_elems:
+            step = (int(active_abs.numel()) // max_q_elems) + 1
+            active_abs = active_abs[::step]
+
+        ref_peak = torch.quantile(active_abs, 0.999)
+        denom = ref_peak.pow(2) + 1e-16
+        thr_lin = 10.0 ** (float(self.config.vad_threshold2define_oracle) / 10.0)
+        raw_vad = ((hp_dry.pow(2) / denom) >= thr_lin) & scheduled_mask
+
+        min_gap_samples = int(
+            round(float(self.config.neglect_silence4oracle_sa) * self.sampling_frequency)
+        )
+        vad_dry = raw_vad.clone()
+        if min_gap_samples > 1 and total_samples > 0:
+            # Exact O(N) binary gap closing (fills internal False runs <= min_gap_samples)
+            # without max_pool1d's O(N*K) CPU overhead or artificial edge-padding smearing.
+            padded = torch.nn.functional.pad(
+                vad_dry.to(dtype=torch.int8), (1, 1), value=0
+            )
+            diffs = padded[1:] - padded[:-1]
+            run_starts = torch.nonzero(diffs == 1, as_tuple=False).squeeze(-1)
+            run_ends = torch.nonzero(diffs == -1, as_tuple=False).squeeze(-1)
+            if int(run_starts.numel()) > 1:
+                gap_starts = run_ends[:-1]
+                gap_ends = run_starts[1:]
+                fill_indices = torch.nonzero(
+                    (gap_ends - gap_starts) <= min_gap_samples, as_tuple=False
+                ).squeeze(-1)
+                for idx in fill_indices.tolist():
+                    vad_dry[int(gap_starts[idx].item()) : int(gap_ends[idx].item())] = True
+
+        tau_dp = int(round(float(torch.argmax(torch.abs(rir), dim=-1).float().mean().item())))
+        if 0 < tau_dp < total_samples:
+            return torch.cat(
+                [
+                    torch.zeros(tau_dp, dtype=torch.bool, device=vad_dry.device),
+                    vad_dry[:-tau_dp],
+                ],
+                dim=0,
+            )
+        if tau_dp >= total_samples:
+            return torch.zeros_like(vad_dry)
+        return vad_dry
 
     def _render_and_place_sources(
         self,
@@ -394,26 +553,33 @@ class BaseScenarioGenerator(Dataset, ABC):
         rirs: dict[str, torch.Tensor],
         activity_samples: dict[str, list[torch.Tensor]],
         scenario_params: dict[str, Any],
-    ) -> dict[str, torch.Tensor]:
-        """Renders reverberant sources and places them into the timeline.
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """Renders reverberant sources with full decay tails and computes clean oracle VADs.
+
+        Applies a 10 ms half-Hann micro-fade to each spliced speech turn, renders full
+        linear FFT convolution with overlap-add accumulation (``+=``) clipped only at
+        ``total_samples``, and derives the direct-path-aligned oracle VAD from the
+        placed anechoic timeline.
 
         Args:
-            clean_speeches_long (Dict[str, torch.Tensor]): Dict of clean speech tensors.
-            rirs (Dict[str, torch.Tensor]): Dict of RIR tensors.
-            activity_samples (Dict[str, List[torch.Tensor]]): Dict of active sample intervals.
-            scenario_params (Dict[str, Any]): The scenario parameters.
+            clean_speeches_long (dict[str, torch.Tensor]): Clean speech tensors per source.
+            rirs (dict[str, torch.Tensor]): RIR tensors per source ``(M, L_rir)``.
+            activity_samples (dict[str, list[torch.Tensor]]): Scheduled sample intervals.
+            scenario_params (dict[str, Any]): Scenario parameters.
 
         Returns:
-            Dict[str, torch.Tensor]: Dictionary mapping source ID to the rendered source signal.
+            tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+                ``(full_source_signals, clean_oracle_vads)`` keyed by ``source_id``.
         """
-        total_samples = int(scenario_params["signal_length"] * self.sampling_frequency)
+        total_samples = int(round(scenario_params["signal_length"] * self.sampling_frequency))
         if not rirs:
-            return {}
-            
-        num_channels = next(iter(rirs.values())).shape[0]
-        full_source_signals = {}
+            return {}, {}
 
-        sliced_speeches = defaultdict(list)
+        num_channels = next(iter(rirs.values())).shape[0]
+        full_source_signals: dict[str, torch.Tensor] = {}
+        clean_oracle_vads: dict[str, torch.Tensor] = {}
+
+        sliced_speeches: dict[str, list[torch.Tensor]] = defaultdict(list)
         for source_id, full_speech_signal in clean_speeches_long.items():
             if source_id not in activity_samples:
                 continue
@@ -421,75 +587,114 @@ class BaseScenarioGenerator(Dataset, ABC):
             samples_processed = 0
             for i in range(0, len(event_samples), 2):
                 if i + 1 < len(event_samples):
-                    segment_length = (event_samples[i + 1] - event_samples[i]).item()
+                    segment_length = int((event_samples[i + 1] - event_samples[i]).item())
                     segment = full_speech_signal[
                         samples_processed : samples_processed + segment_length
                     ]
                     sliced_speeches[source_id].append(segment)
                     samples_processed += segment_length
-                    
+
         sliced_speeches = dict(sliced_speeches)
+        max_fade_samples = int(round(0.010 * self.sampling_frequency))
 
         for source_id, speech_segments in sliced_speeches.items():
             if source_id not in rirs:
                 continue
 
-            convolved_segments = [
-                convolve_clean2microphone(cs_seg.unsqueeze(0), rirs[source_id])
-                for cs_seg in speech_segments
-            ]
-
+            rir_cur = rirs[source_id]
             full_source_signal = torch.zeros(
                 num_channels, total_samples, device=self.acc_device
             )
+            dry_timeline = torch.zeros(
+                total_samples, dtype=torch.float32, device=self.acc_device
+            )
+            scheduled_mask = torch.zeros(
+                total_samples, dtype=torch.bool, device=self.acc_device
+            )
             event_samples = activity_samples[source_id]
-            for i, segment in enumerate(convolved_segments):
-                start_sample = event_samples[i * 2].item()
-                segment_length = segment.shape[1]
-                end_sample = min(start_sample + segment_length, total_samples)
-                segment_length_to_copy = end_sample - start_sample
-                full_source_signal[:, start_sample:end_sample] = segment[
-                    :, :segment_length_to_copy
-                ]
+
+            for i, cs_seg in enumerate(speech_segments):
+                seg_len = int(cs_seg.shape[-1])
+                if seg_len <= 0:
+                    continue
+                faded_seg = cs_seg.to(dtype=torch.float32).clone()
+                fade_len = min(max_fade_samples, seg_len // 2)
+                if fade_len > 1:
+                    theta = torch.linspace(
+                        0.0, math.pi, fade_len, device=faded_seg.device, dtype=torch.float32
+                    )
+                    fade_in = 0.5 * (1.0 - torch.cos(theta))
+                    fade_out = 1.0 - fade_in
+                    faded_seg[:fade_len] *= fade_in
+                    faded_seg[-fade_len:] *= fade_out
+
+                start_sample = int(event_samples[i * 2].item())
+                if start_sample >= total_samples:
+                    continue
+
+                dry_end = min(start_sample + seg_len, total_samples)
+                dry_copy = dry_end - start_sample
+                dry_timeline[start_sample:dry_end] += faded_seg[:dry_copy]
+                scheduled_mask[start_sample:dry_end] = True
+
+                conv_seg = convolve_clean2microphone(
+                    faded_seg.unsqueeze(0),
+                    rir_cur,
+                    truncate_to_clean=False,
+                )
+                end_sample = min(start_sample + int(conv_seg.shape[1]), total_samples)
+                copy_len = end_sample - start_sample
+                full_source_signal[:, start_sample:end_sample] += conv_seg[:, :copy_len]
 
             full_source_signals[source_id] = full_source_signal
+            clean_oracle_vads[source_id] = self._compute_clean_direct_path_vad(
+                dry_timeline=dry_timeline,
+                scheduled_mask=scheduled_mask,
+                rir=rir_cur,
+            )
 
-        return full_source_signals
+        return full_source_signals, clean_oracle_vads
 
     def _mix_and_finalize_scenario(
         self,
         full_source_signals: dict[str, torch.Tensor],
         noise: torch.Tensor | None,
         scenario_params: dict[str, Any],
+        precomputed_vads: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Mixes all signals and generates the final noisy scenario.
 
         Args:
-            full_source_signals (Dict[str, torch.Tensor]): Rendered source signals.
-            noise (Optional[torch.Tensor]): Rendered noise signal.
-            scenario_params (Dict[str, Any]): Scenario configuration parameters.
+            full_source_signals (dict[str, torch.Tensor]): Rendered source signals.
+            noise (torch.Tensor | None): Rendered noise signal.
+            scenario_params (dict[str, Any]): Scenario configuration parameters.
+            precomputed_vads (dict[str, torch.Tensor] | None): Optional precomputed
+                clean direct-path VAD masks keyed by ``source_id``. Defaults to ``None``.
 
         Returns:
-            Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+            tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
                 The noisy signal, frame-wise source count, activity VADs, and raw signal components.
-                
+
         Raises:
             RuntimeError: If scenario has no active sources and no noise.
         """
         signal_components: dict[str, torch.Tensor] = {}
         source_activity_vad: dict[str, torch.Tensor] = {}
-        total_samples = int(scenario_params["signal_length"] * self.sampling_frequency)
+        total_samples = int(round(scenario_params["signal_length"] * self.sampling_frequency))
 
         source_idx = 0
         for source_id, signal in full_source_signals.items():
-            vad = vad_opt_fast_gen(
-                signal,
-                self.sampling_frequency,
-                thr=self.config.vad_threshold2define_oracle,
-                min_on=self.config.neglect_silence4oracle_sa,
-                mode="highpass",
-                cutoff_freq=80.0,
-            ).squeeze()
+            if precomputed_vads is not None and source_id in precomputed_vads:
+                vad = precomputed_vads[source_id].to(device=signal.device, dtype=torch.bool)
+            else:
+                vad = vad_opt_fast_gen(
+                    signal,
+                    self.sampling_frequency,
+                    thr=self.config.vad_threshold2define_oracle,
+                    min_on=self.config.neglect_silence4oracle_sa,
+                    mode="highpass",
+                    cutoff_freq=80.0,
+                ).squeeze()
             source_activity_vad[source_id] = vad
             norm_source = normalize_components(signal, vad=vad.unsqueeze(0))[0]
             signal_components[source_id] = (
@@ -567,15 +772,37 @@ class BaseScenarioGenerator(Dataset, ABC):
     def _load_clean_speech_for_source(
         self, source_info: dict[str, Any], required_samples: int
     ) -> torch.Tensor:
-        """Loads and concatenates audio files for a single source.
+        """Loads continuous clean speech for a single source at target sample rate.
+
+        Uses continuous per-speaker indexing (``db_name``, ``speaker_id``,
+        ``start_frame``) when available, falling back to legacy explicit clip path
+        lists for non-stream source databases.
 
         Args:
-            source_info (Dict[str, Any]): Source metadata containing file paths.
+            source_info (dict[str, Any]): Source descriptor dictionary.
             required_samples (int): Required number of audio samples.
 
         Returns:
-            torch.Tensor: The loaded and concatenated speech tensor.
+            torch.Tensor: 1D concatenated clean speech tensor of length ``required_samples``.
         """
+        if (
+            "db_name" in source_info
+            and "speaker_id" in source_info
+            and "start_frame" in source_info
+        ):
+            db_manager = self.source_dbs[source_info["db_name"]]
+            speech_1d = db_manager.load_speaker_stream_slice(
+                split=str(source_info["split"]),
+                speaker_id=str(source_info["speaker_id"]),
+                start_frame=int(source_info["start_frame"]),
+                required_samples=int(required_samples),
+                target_fs=int(self.sampling_frequency),
+                remove_silence=bool(self.config.remove_silence),
+                vad_thr_db=float(self.config.vad_threshold2select_clean_speech),
+                bridge_gaps_s=float(self.config.bridge_clean_speech_gaps),
+            )
+            return speech_1d.to(self.acc_device)
+
         concatenated_audio = []
         current_length = 0
         all_paths = source_info["clean_speech_paths"]
@@ -631,22 +858,49 @@ class BaseScenarioGenerator(Dataset, ABC):
         Returns:
             Dict[str, Any]: Dictionary containing 'input' and 'meta' data.
         """
-        scenario_params = self.scenarios[index]
+        scenario_params = dict(self.scenarios[index])
+        if self.seed is not None and "scenario_seed" in scenario_params:
+            sc_seed = int(scenario_params["scenario_seed"])
+            random.seed(sc_seed)
+            np.random.seed(sc_seed % (2**32 - 1))
+            torch.manual_seed(sc_seed)
 
         clean_speeches_long, rirs, noise, activity_samples = (
             self._load_source_materials(scenario_params)
         )
 
-        full_source_signals = self._render_and_place_sources(
+        full_source_signals, clean_oracle_vads = self._render_and_place_sources(
             clean_speeches_long, rirs, activity_samples, scenario_params
         )
 
         noisy_signal, source_count, sad_samples, signal_components = (
-            self._mix_and_finalize_scenario(full_source_signals, noise, scenario_params)
+            self._mix_and_finalize_scenario(
+                full_source_signals,
+                noise,
+                scenario_params,
+                precomputed_vads=clean_oracle_vads,
+            )
         )
 
-        rtfs = self._compute_oracle_rtfs(rirs)
-        rT60s = torch.stack([calculate_t60(rir, int(self.transform.sampling_frequency)) for _, rir in rirs.items()])
+        rtfs = (
+            self._compute_oracle_rtfs(rirs)
+            if self.config.compute_oracle_rtfs
+            else None
+        )
+        rT60s = (
+            torch.stack(
+                [
+                    calculate_t60(rir, int(self.transform.sampling_frequency))
+                    for _, rir in rirs.items()
+                ]
+            )
+            if rirs
+            else torch.empty(0)
+        )
+        if int(rT60s.numel()) > 0:
+            finite_rt60s = rT60s[torch.isfinite(rT60s)]
+            if int(finite_rt60s.numel()) > 0:
+                scenario_params["measured_rt60_s"] = float(finite_rt60s.mean().item())
 
         sad_frames = {
             k: self.transform.samples2frames_quantity(v) for k, v in sad_samples.items()
@@ -654,24 +908,19 @@ class BaseScenarioGenerator(Dataset, ABC):
 
         segments = identify_segments(source_count)
 
-        # gt_rtf_stream, gt_ids_stream, id_map = ground_truth_rtf_stream(
-        #     sad_frames, rtfs, segments
-        # )
-
-        meta_data = {
+        meta_data: dict[str, Any] = {
             "scenario_params": scenario_params,
             "source_count": source_count,
             "scenario_id": f"{self.id}_{index}",
-            "rtfs": rtfs,
             "sad_samples": sad_samples,
             "sad_frames": sad_frames,
             "segments": segments,
-            "rirs": rirs,
             "rT60s": rT60s,
-            # "gt_rtf_stream": gt_rtf_stream,
-            # "gt_ids_stream": gt_ids_stream,
-            # "id_map": id_map,
         }
+        if rtfs is not None:
+            meta_data["rtfs"] = rtfs
+        if self.config.save_rirs:
+            meta_data["rirs"] = rirs
 
         if self.config.save_signal_components:
             meta_data["references"] = signal_components

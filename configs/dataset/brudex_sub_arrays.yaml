@@ -1,0 +1,21 @@
+# configs/dataset/brudex_sub_arrays.yaml
+# Zero-storage dynamic subsampling over the 9 physical BRUDEX hearing-aid sub-arrays (M in {2, 3, 4, 6})
+# sharing the precomputed 6-channel BTE_IE scenarios on disk.
+# Tip: Override `dataset.named_mic_arrays=['BTE_front']` (or `['IE']`, etc.) on the CLI to evaluate a single fixed array.
+
+defaults:
+  - brudex
+
+id: "J3_BRUDEX_sub_arrays"
+precomputed_id: "J3_BRUDEX_6ch"
+
+named_mic_arrays:
+  - "BTE_IE"
+  - "BTE"
+  - "BTE_front_IE"
+  - "BTE_rear_IE"
+  - "BTE_left_IE_right"
+  - "BTE_right_IE_left"
+  - "BTE_front"
+  - "BTE_rear"
+  - "IE"

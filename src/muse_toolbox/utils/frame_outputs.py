@@ -16,10 +16,11 @@ instant recovery of:
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 import logging
 import os
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import numpy as np
 import torch
@@ -87,6 +88,115 @@ def _extract_item_num_mics(meta: dict[str, Any], idx: int) -> int:
         return -1
 
 
+def _extract_item_reverb_condition(meta: dict[str, Any], idx: int) -> str:
+    """Extracts string ``reverb_condition`` for batch item ``idx``, or ``""`` if absent.
+
+    Args:
+        meta (dict[str, Any]): Batch metadata dictionary.
+        idx (int): Item index within the batch.
+
+    Returns:
+        str: Reverberation condition label (e.g., ``"low"``) or empty string.
+    """
+    if not isinstance(meta, dict):
+        return ""
+    val: Any = None
+    top_rev = meta.get("reverb_condition")
+    if isinstance(top_rev, list) and idx < len(top_rev):
+        val = top_rev[idx]
+    elif isinstance(top_rev, str):
+        val = top_rev
+    if val is None:
+        sp_list = meta.get("scenario_params")
+        if (
+            isinstance(sp_list, list)
+            and idx < len(sp_list)
+            and isinstance(sp_list[idx], dict)
+        ):
+            val = sp_list[idx].get("reverb_condition")
+    if val is None:
+        return ""
+    s_val = str(val).strip()
+    return "" if s_val.lower() in {"", "none", "nan"} else s_val
+
+
+def _extract_item_mic_indices(meta: dict[str, Any], idx: int) -> tuple[int, ...]:
+    """Extracts physical channel index tuple for batch item ``idx``, or ``()`` if absent."""
+    if not isinstance(meta, dict):
+        return ()
+    val: Any = None
+    top_mi = meta.get("mic_indices")
+    if isinstance(top_mi, list) and idx < len(top_mi):
+        val = top_mi[idx]
+    elif isinstance(top_mi, torch.Tensor) and idx < top_mi.shape[0]:
+        val = top_mi[idx].tolist()
+    if val is None:
+        sp_list = meta.get("scenario_params")
+        if (
+            isinstance(sp_list, list)
+            and idx < len(sp_list)
+            and isinstance(sp_list[idx], dict)
+        ):
+            val = sp_list[idx].get("mic_indices")
+    if val is None:
+        return ()
+    if isinstance(val, torch.Tensor):
+        val = val.detach().cpu().tolist()
+    if isinstance(val, np.ndarray):
+        val = val.tolist()
+    if isinstance(val, (list, tuple)):
+        out: list[int] = []
+        for ch in val:
+            try:
+                out.append(int(ch))
+            except (TypeError, ValueError):
+                return ()
+        return tuple(out)
+    return ()
+
+
+def _extract_item_microphone_array(meta: dict[str, Any], idx: int) -> str:
+    """Extracts string ``microphone_array`` identifier for item ``idx``, or ``""``."""
+    if not isinstance(meta, dict):
+        return ""
+    val: Any = None
+    top_ma = meta.get("microphone_array")
+    if isinstance(top_ma, list) and idx < len(top_ma):
+        val = top_ma[idx]
+    elif isinstance(top_ma, str):
+        val = top_ma
+    if val is None:
+        sp_list = meta.get("scenario_params")
+        if (
+            isinstance(sp_list, list)
+            and idx < len(sp_list)
+            and isinstance(sp_list[idx], dict)
+        ):
+            val = sp_list[idx].get("microphone_array")
+    if val is None:
+        return ""
+    s_val = str(val).strip()
+    return "" if s_val.lower() in {"", "none", "nan"} else s_val
+
+
+def _format_mic_indices_str(indices: Sequence[int]) -> str:
+    """Formats a sequence of channel indices cleanly as a CSV token string."""
+    return ",".join(str(int(i)) for i in indices) if indices else ""
+
+
+def _parse_mic_indices_str(raw: str) -> list[int]:
+    """Parses a comma-separated string of channel indices back into a list of ints."""
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return []
+    out: list[int] = []
+    for tok in cleaned.split(","):
+        s = tok.strip()
+        if s:
+            out.append(int(s))
+    return out
+
+
 class FrameOutputBuffer:
     """Accumulates stitched frame-level evaluation logits and targets grouped by recording.
 
@@ -120,6 +230,9 @@ class FrameOutputBuffer:
         self._rec_logits: dict[str, list[np.ndarray]] = {}
         self._rec_targets: dict[str, list[np.ndarray]] = {}
         self._rec_num_mics: dict[str, int] = {}
+        self._rec_mic_indices: dict[str, tuple[int, ...]] = {}
+        self._rec_mic_array: dict[str, str] = {}
+        self._rec_reverb_cond: dict[str, str] = {}
         self._rec_order: list[str] = []
         self._has_targets: bool = False
 
@@ -229,10 +342,30 @@ class FrameOutputBuffer:
                     self._rec_targets[rec_id] = []
                     self._rec_order.append(rec_id)
                     self._rec_num_mics[rec_id] = _extract_item_num_mics(meta, idx)
-                elif self._rec_num_mics[rec_id] < 0:
-                    nm = _extract_item_num_mics(meta, idx)
-                    if nm >= 0:
-                        self._rec_num_mics[rec_id] = nm
+                    self._rec_mic_indices[rec_id] = _extract_item_mic_indices(meta, idx)
+                    self._rec_mic_array[rec_id] = _extract_item_microphone_array(
+                        meta, idx
+                    )
+                    self._rec_reverb_cond[rec_id] = _extract_item_reverb_condition(
+                        meta, idx
+                    )
+                else:
+                    if self._rec_num_mics[rec_id] < 0:
+                        nm = _extract_item_num_mics(meta, idx)
+                        if nm >= 0:
+                            self._rec_num_mics[rec_id] = nm
+                    if not self._rec_mic_indices.get(rec_id):
+                        mi = _extract_item_mic_indices(meta, idx)
+                        if mi:
+                            self._rec_mic_indices[rec_id] = mi
+                    if not self._rec_mic_array.get(rec_id):
+                        ma = _extract_item_microphone_array(meta, idx)
+                        if ma:
+                            self._rec_mic_array[rec_id] = ma
+                    if not self._rec_reverb_cond.get(rec_id):
+                        rc = _extract_item_reverb_condition(meta, idx)
+                        if rc:
+                            self._rec_reverb_cond[rec_id] = rc
 
                 self._rec_logits[rec_id].append(est_np)
                 if tgt_np is not None:
@@ -301,6 +434,9 @@ class FrameOutputBuffer:
                 "preds": preds,
                 "targets": tgt_arr,
                 "num_mics": int(self._rec_num_mics.get(rec_id, -1)),
+                "mic_indices": list(self._rec_mic_indices.get(rec_id, ())),
+                "microphone_array": self._rec_mic_array.get(rec_id, ""),
+                "reverb_condition": self._rec_reverb_cond.get(rec_id, ""),
                 "num_frames": int(logits_arr.shape[0]),
             }
             if as_probs:
@@ -343,6 +479,9 @@ class FrameOutputBuffer:
         start_frames: list[int] = []
         num_frames: list[int] = []
         num_mics_list: list[int] = []
+        mic_indices_list: list[str] = []
+        mic_array_list: list[str] = []
+        reverb_cond_list: list[str] = []
 
         cursor = 0
         max_classes = max(
@@ -394,6 +533,11 @@ class FrameOutputBuffer:
             start_frames.append(cursor)
             num_frames.append(t_len)
             num_mics_list.append(int(self._rec_num_mics.get(rec_id, -1)))
+            mic_indices_list.append(
+                _format_mic_indices_str(self._rec_mic_indices.get(rec_id, ()))
+            )
+            mic_array_list.append(self._rec_mic_array.get(rec_id, ""))
+            reverb_cond_list.append(self._rec_reverb_cond.get(rec_id, ""))
             cursor += t_len
 
         if per_rec_logits:
@@ -413,6 +557,9 @@ class FrameOutputBuffer:
             "start_frames": np.asarray(start_frames, dtype=np.int64),
             "num_frames": np.asarray(num_frames, dtype=np.int64),
             "num_mics": np.asarray(num_mics_list, dtype=np.int32),
+            "mic_indices": np.asarray(mic_indices_list, dtype=str),
+            "microphone_arrays": np.asarray(mic_array_list, dtype=str),
+            "reverb_conditions": np.asarray(reverb_cond_list, dtype=str),
             "dataset": np.asarray(str(dataset_name)),
             "split": np.asarray(str(split)),
             "frame_shift_s": np.asarray(float(frame_shift_s), dtype=np.float64),
@@ -453,6 +600,9 @@ class FrameOutputBuffer:
         self._rec_logits.clear()
         self._rec_targets.clear()
         self._rec_num_mics.clear()
+        self._rec_mic_indices.clear()
+        self._rec_mic_array.clear()
+        self._rec_reverb_cond.clear()
         self._rec_order.clear()
         self._has_targets = False
 
@@ -494,6 +644,20 @@ def load_frame_outputs(
         start_frames = archive["start_frames"].astype(np.int64)
         num_frames = archive["num_frames"].astype(np.int64)
         num_mics = archive["num_mics"].astype(np.int32)
+        if "mic_indices" in archive:
+            mic_indices = [
+                _parse_mic_indices_str(str(x)) for x in archive["mic_indices"].tolist()
+            ]
+        else:
+            mic_indices = [[] for _ in recording_ids]
+        if "microphone_arrays" in archive:
+            microphone_arrays = [str(x) for x in archive["microphone_arrays"].tolist()]
+        else:
+            microphone_arrays = [""] * len(recording_ids)
+        if "reverb_conditions" in archive:
+            reverb_conditions = [str(x) for x in archive["reverb_conditions"].tolist()]
+        else:
+            reverb_conditions = [""] * len(recording_ids)
         dataset = str(archive["dataset"].item()) if "dataset" in archive else ""
         split = str(archive["split"].item()) if "split" in archive else ""
         frame_shift_s = (
@@ -520,6 +684,9 @@ def load_frame_outputs(
         "start_frames": start_frames,
         "num_frames": num_frames,
         "num_mics": num_mics,
+        "mic_indices": mic_indices,
+        "microphone_arrays": microphone_arrays,
+        "reverb_conditions": reverb_conditions,
         "dataset": dataset,
         "split": split,
         "frame_shift_s": frame_shift_s,
@@ -574,12 +741,24 @@ def iter_recording_frame_outputs(
     preds = data["preds"]
     targets = data["targets"]
     probs = data.get("probs")
+    reverb_conds = data.get("reverb_conditions")
+    if not isinstance(reverb_conds, list) or len(reverb_conds) != len(data["recording_ids"]):
+        reverb_conds = [""] * len(data["recording_ids"])
+    mic_indices_all = data.get("mic_indices")
+    if not isinstance(mic_indices_all, list) or len(mic_indices_all) != len(data["recording_ids"]):
+        mic_indices_all = [[] for _ in data["recording_ids"]]
+    mic_arrays_all = data.get("microphone_arrays")
+    if not isinstance(mic_arrays_all, list) or len(mic_arrays_all) != len(data["recording_ids"]):
+        mic_arrays_all = [""] * len(data["recording_ids"])
 
-    for rec_id, s_idx, length, nm in zip(
+    for rec_id, s_idx, length, nm, mi, ma, rev_c in zip(
         data["recording_ids"],
         data["start_frames"].tolist(),
         data["num_frames"].tolist(),
         data["num_mics"].tolist(),
+        mic_indices_all,
+        mic_arrays_all,
+        reverb_conds,
     ):
         e_idx = s_idx + length
         item: dict[str, Any] = {
@@ -588,6 +767,9 @@ def iter_recording_frame_outputs(
             "preds": preds[s_idx:e_idx],
             "targets": targets[s_idx:e_idx] if targets is not None else None,
             "num_mics": int(nm),
+            "mic_indices": [int(x) for x in mi] if mi else [],
+            "microphone_array": str(ma) if ma is not None else "",
+            "reverb_condition": str(rev_c) if rev_c is not None else "",
             "num_frames": int(length),
         }
         if probs is not None:

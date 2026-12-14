@@ -694,8 +694,9 @@ def evaluate_postprocessor_on_dataset_streams(
         ds_frames = 0
         inferred_ms = ds_max_map.get(ds_name)
 
-        # Track per-num_mics accumulators directly from post-processed counts
+        # Track per-num_mics and optional per-reverb_condition accumulators directly
         nm_stats: dict[int, dict[str, Any]] = {}
+        rev_stats: dict[str, dict[str, Any]] = {}
 
         for rec in rec_iter:
             rec_id = str(rec["recording_id"])
@@ -726,6 +727,20 @@ def evaluate_postprocessor_on_dataset_streams(
             tgt_np = targets_np[:n_frames]
             tgt_t = torch.from_numpy(tgt_np).long()
             num_mics_val = int(rec.get("num_mics", -1))
+            raw_mi = rec.get("mic_indices")
+            mic_indices_val: list[int] | None = (
+                [int(x) for x in raw_mi]
+                if isinstance(raw_mi, (list, tuple)) and len(raw_mi) > 0
+                else None
+            )
+            raw_ma = rec.get("microphone_array", "")
+            mic_array_val = str(raw_ma).strip() if raw_ma is not None else ""
+            if mic_array_val.lower() in {"none", "nan"}:
+                mic_array_val = ""
+            raw_rev = rec.get("reverb_condition", "")
+            rev_cond_val = str(raw_rev).strip() if raw_rev is not None else ""
+            if rev_cond_val.lower() in {"none", "nan"}:
+                rev_cond_val = ""
 
             # Cross-entropy loss matching BaseLitModel (clamped to [0, C - 1])
             n_cls_logits = int(soft_slice.shape[1])
@@ -755,18 +770,23 @@ def evaluate_postprocessor_on_dataset_streams(
             all_preds.append(pred_np)
             all_targets.append(tgt_np)
 
-            per_rec_rows.append(
-                {
-                    "dataset": ds_name,
-                    "recording_id": rec_id,
-                    "num_mics": num_mics_val if num_mics_val >= 0 else np.nan,
-                    "num_frames": n_frames,
-                    "MAE": rec_abs_sum / n_frames,
-                    "MSE": rec_sq_sum / n_frames,
-                    "Accuracy": rec_acc_sum / n_frames,
-                    "loss": rec_ce,
-                }
-            )
+            rec_row: dict[str, Any] = {
+                "dataset": ds_name,
+                "recording_id": rec_id,
+                "num_mics": num_mics_val if num_mics_val >= 0 else np.nan,
+                "num_frames": n_frames,
+                "MAE": rec_abs_sum / n_frames,
+                "MSE": rec_sq_sum / n_frames,
+                "Accuracy": rec_acc_sum / n_frames,
+                "loss": rec_ce,
+            }
+            if rev_cond_val:
+                rec_row["reverb_condition"] = rev_cond_val
+            if mic_indices_val is not None:
+                rec_row["mic_indices"] = mic_indices_val
+            if mic_array_val:
+                rec_row["microphone_array"] = mic_array_val
+            per_rec_rows.append(rec_row)
 
             if num_mics_val >= 0:
                 bucket = nm_stats.setdefault(
@@ -785,9 +805,27 @@ def evaluate_postprocessor_on_dataset_streams(
                 bucket["sq_sum"] += rec_sq_sum
                 bucket["acc_sum"] += rec_acc_sum
 
+            if rev_cond_val:
+                rev_bucket = rev_stats.setdefault(
+                    rev_cond_val,
+                    {
+                        "rec_ids": set(),
+                        "frames": 0,
+                        "abs_sum": 0.0,
+                        "sq_sum": 0.0,
+                        "acc_sum": 0.0,
+                    },
+                )
+                rev_bucket["rec_ids"].add(rec_id)
+                rev_bucket["frames"] += n_frames
+                rev_bucket["abs_sum"] += rec_abs_sum
+                rev_bucket["sq_sum"] += rec_sq_sum
+                rev_bucket["acc_sum"] += rec_acc_sum
+
             meta_item: dict[str, Any] = {
                 "recording_id": [rec_id],
                 "num_mics": [num_mics_val if num_mics_val >= 0 else None],
+                "reverb_condition": [rev_cond_val if rev_cond_val else None],
                 "dataset": [ds_name],
             }
             if compute_ap and ds_ap is not None:
@@ -833,6 +871,14 @@ def evaluate_postprocessor_on_dataset_streams(
             else {}
         )
         ds_ef1_by_nm = ds_ef1.compute_by_num_mics() if include_details else {}
+        ds_ap_by_rev = (
+            ds_ap.compute_by_reverb_condition()
+            if (include_details and compute_ap and ds_ap is not None)
+            else {}
+        )
+        ds_ef1_by_rev = (
+            ds_ef1.compute_by_reverb_condition() if include_details else {}
+        )
         per_ds_results[ds_name] = {
             "summary_row": ds_row,
             "ap_dict": ds_ap_dict,
@@ -842,6 +888,9 @@ def evaluate_postprocessor_on_dataset_streams(
             "nm_stats": nm_stats,
             "ap_by_nm": ds_ap_by_nm,
             "ef1_by_nm": ds_ef1_by_nm,
+            "rev_stats": rev_stats,
+            "ap_by_rev": ds_ap_by_rev,
+            "ef1_by_rev": ds_ef1_by_rev,
         }
 
     # Build summary_df matching SaveTestResultsCallback layout
@@ -918,6 +967,33 @@ def evaluate_postprocessor_on_dataset_streams(
                 row_nm.update(ds_res["ef1_by_nm"][nm])
             nm_rows.append(row_nm)
     num_mics_df = pd.DataFrame(nm_rows)
+
+    rev_rows: list[dict[str, Any]] = []
+    rev_order = {"low": 0, "medium": 1, "high": 2}
+    for ds_name, ds_res in per_ds_results.items():
+        rev_keys = sorted(
+            set(ds_res["rev_stats"].keys())
+            | set(ds_res["ap_by_rev"].keys())
+            | set(ds_res["ef1_by_rev"].keys()),
+            key=lambda x: (rev_order.get(x, 99), x),
+        )
+        if len(rev_keys) <= 1:
+            continue
+        for rev in rev_keys:
+            row_rev: dict[str, Any] = {"dataset": ds_name, "reverb_condition": rev}
+            st = ds_res["rev_stats"].get(rev)
+            if st is not None and st["frames"] > 0:
+                row_rev["num_recordings"] = len(st["rec_ids"])
+                row_rev["num_frames"] = int(st["frames"])
+                row_rev["Accuracy"] = st["acc_sum"] / st["frames"]
+                row_rev["MAE"] = st["abs_sum"] / st["frames"]
+                row_rev["MSE"] = st["sq_sum"] / st["frames"]
+            if rev in ds_res["ap_by_rev"]:
+                row_rev.update(ds_res["ap_by_rev"][rev])
+            if rev in ds_res["ef1_by_rev"]:
+                row_rev.update(ds_res["ef1_by_rev"][rev])
+            rev_rows.append(row_rev)
+    reverb_cond_df = pd.DataFrame(rev_rows)
     per_recording_df = pd.DataFrame(per_rec_rows)
 
     # Compute summary scalar bundle (including Balanced Accuracy & FP/GT chattering)
@@ -945,6 +1021,7 @@ def evaluate_postprocessor_on_dataset_streams(
     return {
         "summary_df": summary_df,
         "num_mics_df": num_mics_df,
+        "reverb_cond_df": reverb_cond_df,
         "per_recording_df": per_recording_df,
         "events_df": combined_events_df,
         "exact_events_df": combined_exact_events_df,
@@ -1042,6 +1119,12 @@ def save_postprocessed_split_outputs(
     nm_df: pd.DataFrame = eval_bundle["num_mics_df"]
     if nm_df is not None and not nm_df.empty:
         nm_df.to_csv(results_dir / f"{split}_metrics_by_num_mics.csv", index=False)
+
+    rev_df: pd.DataFrame | None = eval_bundle.get("reverb_cond_df")
+    if rev_df is not None and not rev_df.empty:
+        rev_df.to_csv(
+            results_dir / f"{split}_metrics_by_reverb_condition.csv", index=False
+        )
 
     per_rec_df: pd.DataFrame = eval_bundle["per_recording_df"]
     if per_rec_df is not None and not per_rec_df.empty:

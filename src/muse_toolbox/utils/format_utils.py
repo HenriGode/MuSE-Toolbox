@@ -1,7 +1,7 @@
 """Formatting and Hydra run-naming utilities for MuSE-Toolbox."""
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from omegaconf import OmegaConf
@@ -102,13 +102,22 @@ def build_run_name(
     """
     parts: list[str] = []
 
-    # 1. Dataset identifier (+ AMI 8-ch circular filter tag)
+    # 1. Dataset identifier (+ AMI 8-ch circular filter & single pinned sub-array tag)
     if isinstance(dataset_cfg, Mapping):
         ds_id = str(dataset_cfg.get("id", "unknown")).strip()
         if ds_id:
             parts.append(ds_id)
         if bool(dataset_cfg.get("only_8ch_circular", False)):
             parts.append("8ch")
+        named_arrs = dataset_cfg.get("named_mic_arrays")
+        if (
+            isinstance(named_arrs, Sequence)
+            and not isinstance(named_arrs, (str, bytes))
+            and len(named_arrs) == 1
+        ):
+            pinned = str(named_arrs[0]).strip()
+            if pinned and pinned not in ds_id:
+                parts.append(pinned)
 
     if not isinstance(model_cfg, Mapping):
         return "_".join(parts) if parts else "run"

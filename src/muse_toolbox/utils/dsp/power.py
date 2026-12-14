@@ -60,21 +60,40 @@ def compute_rms(
 def normalize_components(
     signal_components: torch.Tensor,
     vad: torch.Tensor | None = None,
-    norm_power: float = 1e-2,
+    target_rms: float = 1e-2,
+    norm_power: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Normalizes the signal components to a target power level.
+    """Normalizes signal components to a target Root Mean Square (RMS) amplitude.
 
     Args:
-        signal_components (torch.Tensor): The signal to normalize.
-        vad (torch.Tensor | None): Optional VAD to only consider active regions. Defaults to None.
-        norm_power (float): The target power level to normalize to. Defaults to 1e-2.
+        signal_components (torch.Tensor): Input signal tensor of shape ``(..., C, N)``.
+        vad (torch.Tensor | None): Optional boolean activity mask restricting RMS
+            estimation to active frames/samples. Falls back to unmasked RMS when the
+            mask contains no active elements. Defaults to ``None``.
+        target_rms (float): Target RMS amplitude to normalize to. Defaults to ``1e-2``.
+        norm_power (float | None): Deprecated alias for ``target_rms`` kept for backward
+            compatibility. Defaults to ``None``.
 
     Returns:
-        tuple[torch.Tensor, torch.Tensor]: A tuple containing the normalized signal and the normalization factors.
+        tuple[torch.Tensor, torch.Tensor]: Tuple containing ``(normalized_signal,
+            normalization_factors)``.
     """
-    log.debug(f"Normalizing signal components to power {norm_power}.")
-    norm_factors = norm_power / compute_rms(signal_components, vad)
+    effective_rms = float(target_rms)
+    if norm_power is not None:
+        log.warning(
+            "Parameter 'norm_power' in normalize_components() is deprecated and "
+            "historically operated on RMS units; use 'target_rms' instead."
+        )
+        effective_rms = float(norm_power)
+
+    log.debug(f"Normalizing signal components to target RMS {effective_rms}.")
+    active_vad = vad
+    if active_vad is not None and not bool(torch.any(active_vad)):
+        active_vad = None
+
+    rms = compute_rms(signal_components, active_vad)
+    safe_rms = torch.clamp(rms, min=1e-12)
+    norm_factors = effective_rms / safe_rms
     return signal_components * norm_factors, norm_factors
 
 

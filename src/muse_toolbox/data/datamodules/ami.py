@@ -164,6 +164,7 @@ class AMIDataModule(BaseDataModule):
             eval_min_context_s=self.eval_min_context_s,
             allowed_keys=allowed_keys,
             mic_count_probs=self.mic_count_probs,
+            named_mic_arrays=self.named_mic_arrays,
             single_channel_expansion=self.single_channel_expansion,
             seed=self.seed if self.seed is not None else 777,
             index_subset_tag=self._get_index_subset_tag(),

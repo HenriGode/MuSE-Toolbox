@@ -16,8 +16,11 @@ reset: False
 # Optional shared parent dataset folder ID (e.g., Rand3-8 reusing precomputed Rand8 scenarios)
 precomputed_id: null
 
-# Optional discrete probability distribution over mic counts M in {1..8} (sums to 1.0)
+# Optional discrete probability distribution over mic counts M >= 1 (sums to 1.0)
 mic_count_probs: null
+
+# Optional list or weighted dict of named microphone sub-arrays for dynamic subsampling (mutually exclusive with mic_count_probs)
+named_mic_arrays: null
 
 # Optional single-channel stream override (null: auto-enabled by pipeline for 1-ch models)
 single_channel_expansion: null
