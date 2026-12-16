@@ -653,7 +653,14 @@ class BrudexDataModule(BaseDataModule):
         log.info(f"{indent}  Train DOAs: {self.brudex_config.doas[0]} [°]")
         log.info(f"{indent}  Val DOAs: {self.brudex_config.doas[1]} [°]")
         log.info(f"{indent}  Test DOAs: {self.brudex_config.doas[2]} [°]")
-        log.info(f"{indent}  Time Between Events: {self.generation_config.time_between_events} [s]")
+        log.info(f"{indent}  Activity Mode: {self.generation_config.activity_mode}")
+        if str(self.generation_config.activity_mode).lower() == "conversational":
+            log.info(
+                f"{indent}    Episode Duration: {self.generation_config.episode_duration} [s], "
+                f"Turn Duration Median: {self.generation_config.turn_duration_median} [s]"
+            )
+        else:
+            log.info(f"{indent}    Time Between Events: {self.generation_config.time_between_events} [s]")
         log.info(f"{indent}  Activations Only: {self.generation_config.activations_only}")
         log.info(f"{indent}  Seed: {self.seed}")
 

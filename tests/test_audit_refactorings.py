@@ -849,14 +849,14 @@ def test_tolerant_event_f1_causal_and_non_causal_modes() -> None:
 
 
 def test_ami_segments_default_and_parser_cache_invalidation(tmp_path: Path) -> None:
-    """Verifies YAML defaults ([8400, 600, 600], AMISegmentsXMLParser) and SAD cache refresh."""
+    """Verifies YAML defaults ([4200, 300, 300], AMISegmentsXMLParser) and SAD cache refresh."""
     repo_root = Path("/data4/Henri/MuSE-Toolbox")
     sim_cfg = yaml.safe_load(
         (repo_root / "configs/dataset/base_simulated_dataset.yaml").read_text(
             encoding="utf-8"
         )
     )
-    assert sim_cfg["num_scenarios"] == [8400, 600, 600]
+    assert sim_cfg["num_scenarios"] == [4200, 300, 300]
 
     ami_cfg = yaml.safe_load(
         (repo_root / "configs/dataset/ami.yaml").read_text(encoding="utf-8")

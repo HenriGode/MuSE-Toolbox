@@ -12,7 +12,7 @@ import torchaudio
 from tqdm import tqdm
 
 from muse_toolbox.data.databases.base_DBs import BaseSourceDB
-from muse_toolbox.utils import load_audio, vad_opt_fast_gen
+from muse_toolbox.utils import compress_clean_silences, load_audio
 
 log = logging.getLogger(__name__)
 
@@ -320,6 +320,8 @@ class LibrispeechDatabase(BaseSourceDB):
         vad_thr_db: float = -30.0,
         bridge_gaps_s: float = 0.25,
         wrap_crossfade_ms: float = 10.0,
+        clean_speech_collar_s: float = 0.05,
+        clean_speech_crossfade_s: float = 0.01,
     ) -> torch.Tensor:
         """Loads a continuous cyclic audio slice for a speaker at ``target_fs``.
 
@@ -334,14 +336,20 @@ class LibrispeechDatabase(BaseSourceDB):
             start_frame (int): Starting frame index in the speaker's native stream.
             required_samples (int): Number of samples needed at ``target_fs``.
             target_fs (int): Target sampling frequency in Hz.
-            remove_silence (bool, optional): Strip utterance silences via VAD before
-                concatenation. Defaults to ``False``.
+            remove_silence (bool, optional): Compress internal dead-air silences via
+                collar-protected VAD and half-Hann crossfading before concatenation.
+                Defaults to ``False``.
             vad_thr_db (float, optional): Threshold in dB when ``remove_silence=True``.
                 Defaults to ``-30.0``.
-            bridge_gaps_s (float, optional): Gap-bridging horizon in seconds when
-                ``remove_silence=True``. Defaults to ``0.25``.
+            bridge_gaps_s (float, optional): Legacy compatibility argument retained for
+                base interface parity. Defaults to ``0.25``.
             wrap_crossfade_ms (float, optional): Half-Hann crossfade duration in ms at
                 wrap-around seams. Defaults to ``10.0``.
+            clean_speech_collar_s (float, optional): Protective pre/post speech collar
+                duration in seconds when ``remove_silence=True``. Defaults to ``0.05``.
+            clean_speech_crossfade_s (float, optional): Half-Hann crossfade duration in
+                seconds inside collars and across utterances when ``remove_silence=True``.
+                Defaults to ``0.01``.
 
         Returns:
             torch.Tensor: 1D float32 speech tensor of length ``required_samples``.
@@ -349,6 +357,7 @@ class LibrispeechDatabase(BaseSourceDB):
         Raises:
             KeyError: If ``speaker_id`` does not exist in ``split``.
         """
+        _ = bridge_gaps_s
         if required_samples <= 0:
             return torch.zeros(0, dtype=torch.float32)
 
@@ -371,7 +380,10 @@ class LibrispeechDatabase(BaseSourceDB):
         required_native = int(
             math.ceil(required_samples * float(native_sr) / float(target_fs))
         ) + (64 if native_sr != target_fs else 0)
-        cf_samples = int(round((wrap_crossfade_ms / 1000.0) * native_sr))
+        wrap_cf_samples = int(round((wrap_crossfade_ms / 1000.0) * native_sr))
+        silence_cf_samples = max(
+            0, int(round(float(clean_speech_crossfade_s) * native_sr))
+        )
 
         utt_idx = bisect.bisect_right(cum_end_frames, cursor)
         if utt_idx >= len(rel_paths):
@@ -384,8 +396,9 @@ class LibrispeechDatabase(BaseSourceDB):
         collected: list[torch.Tensor] = []
         collected_frames = 0
         pending_wrap_cf = False
+        effective_total = max(1, int(total_frames * (0.65 if remove_silence else 1.0)))
         max_utterance_reads = len(rel_paths) * max(
-            4, (required_native // max(total_frames, 1)) + 4
+            4, (required_native // effective_total) + 4
         )
         reads = 0
 
@@ -398,30 +411,37 @@ class LibrispeechDatabase(BaseSourceDB):
                 )
             wav_1d = audio_tensor.mean(dim=0).to(dtype=torch.float32)
 
+            full_ref_peak: torch.Tensor | None = None
             if intra_offset > 0:
+                if remove_silence and int(wav_1d.numel()) > 0:
+                    hp_full = torchaudio.functional.highpass_biquad(
+                        wav_1d.unsqueeze(0), native_sr, 80.0
+                    ).squeeze(0)
+                    full_ref_peak = torch.quantile(torch.abs(hp_full), 0.999)
                 wav_1d = wav_1d[intra_offset:]
                 intra_offset = 0
 
             if remove_silence and int(wav_1d.numel()) > 0:
-                vad_mask = vad_opt_fast_gen(
-                    wav_1d.view(1, 1, -1),
-                    native_sr,
-                    thr=vad_thr_db,
-                    min_on=bridge_gaps_s,
-                    mode="highpass",
+                wav_1d = compress_clean_silences(
+                    wav_1d,
+                    fs=float(native_sr),
+                    thr_db=vad_thr_db,
+                    collar_s=clean_speech_collar_s,
+                    crossfade_s=clean_speech_crossfade_s,
                     cutoff_freq=80.0,
-                ).squeeze()
-                if vad_mask.ndim == 1 and int(vad_mask.numel()) == int(wav_1d.numel()):
-                    wav_1d = wav_1d[vad_mask]
-                elif not bool(torch.any(vad_mask)):
-                    wav_1d = wav_1d[:0]
+                    ref_peak=full_ref_peak,
+                )
 
             if int(wav_1d.numel()) > 0:
                 if pending_wrap_cf:
                     collected_frames += self._append_with_crossfade(
-                        collected, wav_1d, cf_samples
+                        collected, wav_1d, wrap_cf_samples
                     )
                     pending_wrap_cf = False
+                elif remove_silence and len(collected) > 0:
+                    collected_frames += self._append_with_crossfade(
+                        collected, wav_1d, silence_cf_samples
+                    )
                 else:
                     collected.append(wav_1d)
                     collected_frames += int(wav_1d.shape[0])

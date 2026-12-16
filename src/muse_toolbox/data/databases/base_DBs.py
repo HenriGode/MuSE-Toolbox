@@ -99,6 +99,8 @@ class BaseSourceDB(BaseDB, ABC):
         vad_thr_db: float = -30.0,
         bridge_gaps_s: float = 0.25,
         wrap_crossfade_ms: float = 10.0,
+        clean_speech_collar_s: float = 0.05,
+        clean_speech_crossfade_s: float = 0.01,
     ) -> torch.Tensor:
         """Loads a continuous cyclic audio slice for a speaker at ``target_fs``.
 
@@ -115,6 +117,10 @@ class BaseSourceDB(BaseDB, ABC):
                 Defaults to ``0.25``.
             wrap_crossfade_ms (float, optional): Half-Hann crossfade duration in ms when
                 wrapping around the end of the speaker stream. Defaults to ``10.0``.
+            clean_speech_collar_s (float, optional): Protective pre/post speech collar
+                duration in seconds when ``remove_silence=True``. Defaults to ``0.05``.
+            clean_speech_crossfade_s (float, optional): Half-Hann crossfade duration in
+                seconds when splicing silence-compressed speech runs. Defaults to ``0.01``.
 
         Returns:
             torch.Tensor: 1D float32 audio tensor of shape ``(required_samples,)``.
@@ -132,6 +138,8 @@ class BaseSourceDB(BaseDB, ABC):
             vad_thr_db,
             bridge_gaps_s,
             wrap_crossfade_ms,
+            clean_speech_collar_s,
+            clean_speech_crossfade_s,
         )
         raise NotImplementedError(
             f"{type(self).__name__} does not support continuous speaker streaming."

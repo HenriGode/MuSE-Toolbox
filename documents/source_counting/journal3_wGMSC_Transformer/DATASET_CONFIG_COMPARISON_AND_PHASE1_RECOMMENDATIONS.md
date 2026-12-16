@@ -2,7 +2,7 @@
 
 **Project:** `MuSE-Toolbox` (Journal 3: *Geometry-Agnostic and Geometry-Informed Online Sound Source Counting*)  
 **Date:** 2026-12-16  
-**Status:** **✅ Phase 1 Configs + Clamped-Gaussian SIR + Exact 3D BRUDEX Coordinates + Stratified Reverb/Mic Quotas Implemented & Verified (`63/63` unit tests passing)**  
+**Status:** **✅ Phase 1 Configs + Phase 2 `P2-1` (`120.0 s`, `[4200, 300, 300]`, Collar Silence Compression, Coupled-Floor Conversational Turns) Implemented & Verified (`12/12` B1–B6/P2-1, `18/18` Audit, `3/3` Pipeline Tests Passing)**  
 **Reference Documents:**
 - [DATASET_AUDIT_AND_GENERALIZATION_REPORT.md](file:///data4/Henri/MuSE-Toolbox/documents/source_counting/journal3_wGMSC_Transformer/DATASET_AUDIT_AND_GENERALIZATION_REPORT.md)
 - [journal3.tex (Section V: Datasets)](file:///data4/Henri/MuSE-Toolbox/documents/source_counting/journal3_wGMSC_Transformer/paper_draft_notes/journal3.tex#L1030-L1168)
@@ -57,8 +57,8 @@ All seven datasets in Journal 3 are now mapped 1-to-1 to concrete Hydra configs:
 
 | Parameter / Axis (`YAML Key`) | `Circ8` | `Rand10` | `Rand2-10` | `BRUDEX6` | `BRUDEX2-6` | `AMI8` | `AMI` | Cross-Dataset Alignment Note |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`num_scenarios`** vs. **`*_meetings`** | `[8400, 600, 600]` | `[8400, 600, 600]` | `[8400, 600, 600]` | `[8400, 600, 600]` | `[8400, 600, 600]` | `134 / 18 / 16` meetings (`198 / 22 / 24` array recs) | `134 / 18 / 16` meetings (`268 / 36 / 32` array recs) | `8,400` independent train rooms/geometries; `~67` test rooms per $M$ on `Rand2-10`; `40` test rooms per `(reverb, M)` cell on `BRUDEX2-6`. |
-| **`signal_lengths`** vs. meeting length | `60.0` s | `60.0` s | `60.0` s | `60.0` s | `60.0` s | `~15–55 min` (mean `~35 min`) | `~15–55 min` (mean `~35 min`) | `11` causal stitched windows per sim recording; only `3.0×` `BRUDEX` `20 s` noise loop; full random offsets into `300 s` `DEMAND`. |
+| **`num_scenarios`** vs. **`*_meetings`** | `[4200, 300, 300]` | `[4200, 300, 300]` | `[4200, 300, 300]` | `[4200, 300, 300]` | `[4200, 300, 300]` | `134 / 18 / 16` meetings (`198 / 22 / 24` array recs) | `134 / 18 / 16` meetings (`268 / 36 / 32` array recs) | `4,200` independent train rooms/geometries; `33–34` test rooms per $M$ on `Rand2-10`; `20` test rooms per `(reverb, M)` cell on `BRUDEX2-6`. |
+| **`signal_lengths`** vs. meeting length | `120.0` s | `120.0` s | `120.0` s | `120.0` s | `120.0` s | `~15–55 min` (mean `~35 min`) | `~15–55 min` (mean `~35 min`) | `23` causal stitched windows per sim recording (~`5–6` `[15,30] s` episodes); `6.0×` crossfaded `BRUDEX` `20 s` noise loop; full random offsets into `300 s` `DEMAND`. |
 | **Total Unique Audio Duration** | `140 / 10 / 10 h` | `140 / 10 / 10 h` | `140 / 10 / 10 h` *(shared)* | `140 / 10 / 10 h` | `140 / 10 / 10 h` *(shared)* | `79.65 / 9.67 / 9.06 h` (`135.41 h` aug train) | `79.65 / 9.67 / 9.06 h` (`135.41 h` aug train) | Matches AMI's effective augmented training epoch (`135.4 h`) and val/test durations (`~9.5 h`). |
 
 ---
@@ -70,7 +70,7 @@ All seven datasets in Journal 3 are now mapped 1-to-1 to concrete Hydra configs:
 | **Array Topology** | `circle`, `regular` | `square_area`, `random` | Subset of `Rand10` | `BTE_IE` (KEMAR 45 BM head) | Subset of `BRUDEX6` | `Array1` (all) + Edinburgh `Array2` | All `Array1` & `Array2` | `Circ8` matches `AMI8`; `Rand10`/`Rand2-10` span all $M \in \{2..10\}$ in `20×20 cm`. |
 | **3D Aperture & Inter-Mic Spacing** | `r = 10 cm` (`20 cm` dia.; `7.65–20.0 cm`) | `20×20 cm` (`max_distance: 0.20`, `min_distance: 0.02`, diag `28.3 cm`) | Subsets of `Rand10` | Exact 3D KEMAR: `IE` `[±71.5, 0, 0]`, `BTE_front` `[±80, 0, +25.0]`, `BTE_rear` `[±80, -15.2, +20.3] mm` (`15.9 mm` 3D BTE, `26.4–26.7 mm` BTE–IE, `143–160 mm` inter-aural) | Variable subsets of 3D KEMAR | `r = 10 cm` (`20 cm` dia.) | `8-ch circ` (`20 cm`) + `Idiap 4-ch ceiling` (`20 cm`) + `TNO linear` (`90 cm`, `10 cm` step) | Corrected `BRUDEX` 3D coordinates verified from `README.txt`, Kayser et al. (2009), and 48 kHz BRUDEX `0°/180°` direct-path TOAs. |
 | **Channel Count $M$ & `mic_count_probs`** | Fixed `8` (`null`) | Fixed `10` (`null`) | `{2..10: 1/9}` | Fixed `6` (`null`) | `{2..6: 0.2}` | Fixed `8` (`null`) | `4, 8, 9, 10` (Train `198×8, 38×4, 31×10, 1×9`; Val `22×8, 10×4, 4×10`; Test `24×8, 4×4, 4×10`) | Every channel count in `BRUDEX` and `AMI` is now covered in-distribution by `Rand2-10`. |
-| **Eval Stratification (`_eval_mic_assignments` & `reverb_conditions`)** | Fixed (`8`) | Fixed (`10`) | Stratified `66–67` per $M \in \{2..10\}$ in `val`/`test` | Stratified `2800` / `200` / `200` per reverb (`±1`) | Jointly stratified `40` per `(reverb, M)` cell (`120` per $M$) | Fixed (`8`) | Fixed (`4/8/9/10`) | Zero-variance deterministic `val`/`test` evaluation across both reverberation conditions and microphone counts (`±1`). *(Same for `brudex_sub_arrays`: `22–23` per cell, `66–67` per array.)* |
+| **Eval Stratification (`_eval_mic_assignments` & `reverb_conditions`)** | Fixed (`8`) | Fixed (`10`) | Stratified `33–34` per $M \in \{2..10\}$ in `val`/`test` | Stratified `1400` / `100` / `100` per reverb (`±1`) | Jointly stratified `20` per `(reverb, M)` cell (`60` per $M$) | Fixed (`8`) | Fixed (`4/8/9/10`) | Zero-variance deterministic `val`/`test` evaluation across both reverberation conditions and microphone counts (`±1`). *(Same for `brudex_sub_arrays`: `11–12` per cell, `33–34` per array.)* |
 | **`named_mic_arrays`** / **Orientation** | `null` / `random` XY yaw (`restrict_rot_2_xy_plane: True`) | `null` / `random` XY yaw (`True`) | Inherited | `null` *(9 subsets in `brudex_sub_arrays.yaml`)* / Fixed KEMAR (`+y`) | `null` / Fixed | `null` / Fixed per room | `null` / Fixed per room | Horizontal planar arrays in 3D rooms match `AMI`. |
 
 ---
@@ -103,20 +103,20 @@ All seven datasets in Journal 3 are now mapped 1-to-1 to concrete Hydra configs:
 | Parameter / Axis (`YAML Key`) | `Circ8` | `Rand10` | `Rand2-10` | `BRUDEX6` | `BRUDEX2-6` | `AMI8` | `AMI` | Cross-Dataset Alignment Note |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`max_sources`** | `4` | `4` | `4` | `4` | `4` | `4` *(rare 5 clamped)* | `4` | Identical $K_{\max} = 4$ (5 classes). |
-| **`initial_noise_only_duration`** | `[0.5, 3.0] s` | Same | Same | Same | Same | Natural start | Natural start | Proportionate to `60.0 s` scenarios (`~3%` average). |
-| **`time_between_events`** (`fix_seglen: False`, `activations_only: False`) | `[0.05, 10.0] s` | Same | Same | Same | Same | Real turns (`~30 ev/min`, `75.9%` overlaps `< 1.0 s`) | Same | `50 ms` floor enables tight overlapping turn handoffs without sub-window micro-blips; heavy-tailed burst distributions deferred to Phase 2. |
+| **`initial_noise_only_duration`** | `[0.5, 3.0] s` | Same | Same | Same | Same | Natural start | Natural start | Proportionate to `120.0 s` scenarios (`~1.5%` average). |
+| **`activity_mode` & Clean Trim** | `"conversational"`, `remove_silence: True` (`50 ms / 10 ms`) | Same | Same | Same | Same | Real turns (`~30 ev/min`, `75.2%` overlaps `< 1.0 s`) | Same | **Implemented `P2-1`:** `[15, 30] s` episodes (`0.5` `±1` floor drift), `[2.5, 15.0] s` turn median ($\sigma_{\ln}=1.0$), `0.5` overlap/gap (`0.5/1.5 s`), `0.5` backchannel (`0.5 s`); `28.0 ev/min` (`29.6% < 20/min`). Legacy `random_walk` (`time_between_events: [0.05, 10.0] s`) retained as toggle. |
 | **Oracle Label Rule** (`vad_threshold2define_oracle` + `neglect_silence4oracle_sa` vs. `label_parser`) | `-30 dB` + `0.25 s` closing (direct-path shifted dry clean) | Same | Same | Same | Same | `AMISegmentsXMLParser` (`segments.xml`) | `AMISegmentsXMLParser` | `0.25 s` bridges waveform zero-crossings & stop consonants without falsely labeling `0.3–1.0 s` pauses as active; `AMIWordsXMLParser` remains available via CLI as an optional diagnostic. |
 | **`augmentation.*`** | `enabled: false` | `false` | `false` | `false` | `false` | `enabled: true` (`+70%`, `2/3/4` spk, `SIR ~ N(0, 4^2) ∈ [-10, 10]`) | Identical | Both sim (`~50%`) and augmented AMI (`48.3%`) train at matching overlap density. |
 
 ---
 
-## 3. Phase 2 Backlog (Remaining Code-Dependent Upgrades for Next Discussion)
+## 3. Phase 2 Backlog (Progress & Remaining Upgrades — See [Phase 2 Roadmap](file:///data4/Henri/MuSE-Toolbox/documents/source_counting/journal3_wGMSC_Transformer/DATASET_PHASE2_AUDIT_AND_IMPLEMENTATION_ROADMAP.md))
 
-With Phase 1 (plus Cornell-style Gaussian SIR and exact 3D BRUDEX coordinates) completed and verified, the following code-dependent upgrades remain ready for **Phase 2** discussion:
+With Phase 1 and **Phase 2 `P2-1`** completed and verified, the status of the remaining Phase 2 items is tracked in detail in [DATASET_PHASE2_AUDIT_AND_IMPLEMENTATION_ROADMAP.md](file:///data4/Henri/MuSE-Toolbox/documents/source_counting/journal3_wGMSC_Transformer/DATASET_PHASE2_AUDIT_AND_IMPLEMENTATION_ROADMAP.md):
 
-| Phase 2 Item | Why Code Changes Are Needed | High-Level Scope |
+| Phase 2 Item | Status / Note | High-Level Scope |
 | :--- | :--- | :--- |
-| **P2-1: Multi-Regime Turn & Backchannel Dynamics** | Uniform `[0.05, 10.0] s` only places `~9.5%` of intervals below `1.0 s` (vs. `55–76%` in AMI). | Regime-mixture activation generator (heavy-tailed short backchannels `0.2–0.8 s` + quick turn handoffs + solo/silence plateaus alongside dense $K=0..4$ scenes). |
+| **P2-1: Coupled-Floor Turn Dynamics & Collar Clean Silence Compression** | **✅ Done (2026-12-16)** | `remove_silence: True` (`50 ms` collar, `10 ms` Hann crossfade), `activity_mode: "conversational"`, `120.0 s` / `[4200, 300, 300]`. |
 | **P2-2: Spatially Uncorrelated Sensor Noise + Directional Non-Speech Distractors** | `PraAnfScenarioGeneratorDataset` currently renders only isotropic diffuse ANF noise. | Add configurable white/pink microphone self-noise floor (`SNR_self ~ 25–45 dB`) plus occasional PRA-convolved directional non-speech point distractors (labeled $K_t = 0$). |
 | **P2-3: On-the-Fly Gain & Mic-Calibration Augmentation** | `DynamicChunkDataset` slices static `RMS ~ 0.011–0.020` waveforms (`AMI` spans `~22 dB`, `0.003–0.040`). | Training-only random global chunk gain (`[-12, +6] dB`) + mild per-mic gain jitter (`±1.0–1.5 dB`). |
 | **P2-4: Optional Wider-Aperture / Multi-Topology Generalization Set** | `Circ8` & `Rand10` stay anchored at `20 cm` (leaving `AMI` TNO `90 cm` linear as an unseen-aperture test). | Decide whether to keep `90 cm` strictly unseen or add an optional wider-aperture (`10–100 cm`, mixed linear/planar/circular) training variant. |

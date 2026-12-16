@@ -573,6 +573,7 @@ def test_brudex_6ch_base_and_dynamic_subarrays() -> None:
     """Verifies 6-ch BTE_IE base + named/random dynamic sub-arrays and mic_indices persistence."""
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
+    from hydra.utils import instantiate
     from muse_toolbox.utils.frame_outputs import (
         iter_recording_frame_outputs,
         load_frame_outputs,
@@ -816,6 +817,7 @@ def test_post_audit_edge_cases_and_interactions() -> None:
     """Verifies noise-only mixing, SIR ID lookup, 1-ch sub-arrays, array geometry, DEMAND sorting, and config hygiene."""
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
+    from hydra.utils import instantiate
     from muse_toolbox.data.databases.demand import DemandDatabase
     from muse_toolbox.data.simulation.microphone_array import MicrophoneArray
     from muse_toolbox.pipelines.source_counting_pipeline import resolve_test_datamodules
@@ -1101,6 +1103,7 @@ def test_phase1_configs_gaussian_sir_and_brudex_3d_coords() -> None:
     import random as py_random
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
+    from hydra.utils import instantiate
     from muse_toolbox.data.databases.brudex_dbs import (
         BRUDEX_CHANNEL_COORDS_M,
         get_brudex_mic_pos,
@@ -1207,16 +1210,24 @@ def test_phase1_configs_gaussian_sir_and_brudex_3d_coords() -> None:
         elif ds_name == "ami":
             assert cfg.dataset.only_8ch_circular is False
         elif ds_name.startswith("pra_anf") or ds_name.startswith("brudex"):
-            assert list(cfg.dataset.num_scenarios) == [8400, 600, 600]
+            assert list(cfg.dataset.num_scenarios) == [4200, 300, 300]
             gc = cfg.dataset.generation_config
-            assert float(gc.signal_lengths) == 60.0
+            assert float(gc.signal_lengths) == 120.0
             assert float(gc.snrs.min) == 5.0 and float(gc.snrs.max) == 25.0
             assert float(gc.source_power_range) == 20.0
             assert float(gc.sir_std) == 4.0
             assert bool(gc.sir_zero_mean) is True
-            assert float(gc.time_between_events.min) == 0.05
-            assert float(gc.time_between_events.max) == 10.0
+            assert bool(gc.remove_silence) is True
+            assert float(gc.clean_speech_collar_s) == 0.05
+            assert float(gc.clean_speech_crossfade_s) == 0.01
+            assert str(gc.activity_mode) == "conversational"
+            assert float(gc.episode_duration.min) == 15.0
+            assert float(gc.episode_duration.max) == 30.0
+            assert float(gc.turn_duration_median.min) == 2.5
+            assert float(gc.turn_duration_median.max) == 15.0
             assert float(gc.neglect_silence4oracle_sa) == 0.25
+            inst_gc = instantiate(gc)
+            assert str(inst_gc.activity_mode) == "conversational"
 
     # Verify Rand10 3D room placement with new bounds & 15 deg min DOA succeeds reliably
     GlobalHydra.instance().clear()
@@ -1570,6 +1581,287 @@ def test_stratified_reverb_and_eval_mic_quotas() -> None:
         assert w_counts == {2: 50, 4: 30, 6: 20}
 
 
+def test_p2_1a_close_short_gaps_and_collar_silence_compression() -> None:
+    """Verifies O(N) edge-safe gap closing and collar-protected clean silence compression."""
+    import math
+    import soundfile as sf
+    from muse_toolbox.data.databases.librispeech import LibrispeechDatabase
+    from muse_toolbox.utils import close_short_gaps_1d, compress_clean_silences, vad_opt_fast_gen
+
+    fs = 16000
+
+    # 1. close_short_gaps_1d preserves active runs right at signal boundaries (zero edge erosion)
+    raw_mask = torch.zeros(1000, dtype=torch.bool)
+    raw_mask[:20] = True
+    raw_mask[50:80] = True
+    raw_mask[400:430] = True
+    raw_mask[-15:] = True
+    closed = close_short_gaps_1d(raw_mask, min_gap_samples=100)
+    assert bool(torch.all(closed[:80]).item())
+    assert not bool(torch.any(closed[80:400]).item())
+    assert bool(torch.all(closed[-15:]).item())
+
+    # vad_opt_fast_gen must also preserve edge energy without eroding boundaries
+    edge_sig = torch.zeros((1, 1, fs), dtype=torch.float32)
+    t_edge = torch.arange(fs, dtype=torch.float32) / fs
+    tone = 0.5 * torch.sin(2.0 * math.pi * 440.0 * t_edge)
+    edge_sig[0, 0, :320] = tone[:320]
+    edge_sig[0, 0, 500:900] = tone[500:900]
+    edge_vad = vad_opt_fast_gen(edge_sig, fs=float(fs), thr=-30.0, min_on=0.25, mode="highpass")
+    assert bool(edge_vad[0, 0, 200].item())
+    assert bool(edge_vad[0, 0, 350].item())  # 180-sample gap bridged cleanly
+
+    # 2. compress_clean_silences preserves micro-pauses, excises long dead air, respects ref_peak
+    def _sine(dur_s: float, freq: float = 440.0, amp: float = 0.6) -> torch.Tensor:
+        n = int(round(dur_s * fs))
+        tt = torch.arange(n, dtype=torch.float32) / fs
+        fade = min(int(0.01 * fs), n // 4)
+        w = amp * torch.sin(2.0 * math.pi * freq * tt)
+        if fade > 1:
+            ramp = 0.5 * (1.0 - torch.cos(torch.linspace(0.0, math.pi, fade)))
+            w[:fade] *= ramp
+            w[-fade:] *= 1.0 - ramp
+        return w
+
+    speech_demo = torch.cat(
+        [
+            torch.zeros(int(0.8 * fs)),      # leading dead air
+            _sine(0.9, 440.0),               # burst 1
+            torch.zeros(int(0.08 * fs)),     # 80 ms breath micro-pause (<= 2*50ms collar -> kept)
+            _sine(0.9, 520.0),               # burst 2
+            torch.zeros(int(1.20 * fs)),     # 1.2 s dead-air pause (> 2*50ms -> compressed)
+            _sine(0.9, 660.0),               # burst 3
+            torch.zeros(int(0.8 * fs)),      # trailing dead air
+        ],
+        dim=0,
+    )
+    comp = compress_clean_silences(
+        speech_demo, fs=float(fs), thr_db=-30.0, collar_s=0.05, crossfade_s=0.01
+    )
+    assert int(round(2.7 * fs)) <= int(comp.numel()) <= int(round(3.2 * fs))
+    # Under 0.25 s oracle gap closing, compressed speech must have zero internal dropouts
+    pk = torch.quantile(torch.abs(comp), 0.999)
+    comp_vad = (comp.pow(2) / (pk.pow(2) + 1e-16)) >= (10.0 ** (-30.0 / 10.0))
+    oracle_comp = close_short_gaps_1d(comp_vad, int(round(0.25 * fs)))
+    pad_m = torch.nn.functional.pad(oracle_comp.to(torch.int8), (1, 1), value=0)
+    assert int(torch.sum((pad_m[1:] - pad_m[:-1]) == 1).item()) == 1
+
+    # Pure quiet tail slice with external loud ref_peak must return empty (no noise boost)
+    quiet_tail = 1e-3 * _sine(0.5, 440.0, amp=1.0)
+    assert int(compress_clean_silences(quiet_tail, fs=float(fs), ref_peak=0.6).numel()) == 0
+
+    # 3. LibrispeechDatabase.load_speaker_stream_slice(..., remove_silence=True) + intra_offset guard
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        utt_dir = root / "librispeech" / "dev-clean" / "84" / "121123"
+        utt_dir.mkdir(parents=True)
+        utt_audio = torch.cat(
+            [
+                _sine(1.0, 440.0),
+                torch.zeros(int(1.5 * fs)),
+                _sine(1.0, 660.0),
+                1e-4 * _sine(1.5, 220.0, amp=1.0),  # trailing quiet room tone [3.5s .. 5.0s]
+            ],
+            dim=0,
+        )
+        sf.write(str(utt_dir / "84-121123-0000.flac"), utt_audio.numpy(), fs)
+        db = LibrispeechDatabase(root_dir=root, signal_lengths=2.0, splits=["dev-clean"])
+        db.prepare_data()
+
+        # Starting inside trailing quiet room tone (4.2 s) must skip tail and wrap to active 440 Hz burst
+        sliced = db.load_speaker_stream_slice(
+            split="val",
+            speaker_id="84",
+            start_frame=int(4.2 * fs),
+            required_samples=int(1.8 * fs),
+            target_fs=fs,
+            remove_silence=True,
+            clean_speech_collar_s=0.05,
+            clean_speech_crossfade_s=0.01,
+        )
+        assert sliced.shape == (int(1.8 * fs),)
+        assert float(torch.sqrt(torch.mean(sliced[: int(0.5 * fs)] ** 2)).item()) > 0.1
+
+
+def test_p2_1b_simplified_conversational_turn_generator() -> None:
+    """Verifies simplified conversational scheduler schema, invariants, and low-transition tail."""
+    import random as py_random
+    from muse_toolbox.data.databases.base_DBs import BaseRIRsDB, BaseSourceDB
+    from muse_toolbox.data.simulation.base_scenario_generator import (
+        BaseScenarioGenerator,
+        ScenarioGenerationConfig,
+    )
+    from muse_toolbox.utils import STFTtransform
+
+    fs = 16000
+    tf = STFTtransform(window_type="hann", frame_length=0.025, frame_shift=0.010, sampling_frequency=fs)
+
+    class _MockSourceDB(BaseSourceDB):
+        supports_continuous_speaker_stream = True
+
+        def __init__(self, root_dir: Path) -> None:
+            super().__init__(root_dir, 120.0)
+
+        def prepare_data(self) -> None:
+            pass
+
+        def get_speaker_clips(self, split: str) -> dict[str, list[Any]]:
+            _ = split
+            return {}
+
+        def get_speaker_stream_lengths(self, split: str) -> dict[str, int]:
+            _ = split
+            return {f"spk_{i}": 200 * fs for i in range(4)}
+
+    class _ConvTestGen(BaseScenarioGenerator):
+        def _sample_scenario_parameters(self) -> dict[str, Any]:
+            return {"num_sources": 4, "signal_length": 120.0, "snr": 15.0, "sirs": [0.0] * 4}
+
+        def _get_sources_for_scenario(self, scenario_params: dict[str, Any]) -> list[dict[str, Any]]:
+            _ = scenario_params
+            entries = self._sample_unique_speaker_entries(4)
+            return [{**ent, "id": f"Spk_{i}"} for i, ent in enumerate(entries)]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src_db = _MockSourceDB(Path(tmp))
+        conv_cfg = ScenarioGenerationConfig(
+            max_sources=4,
+            signal_lengths=120.0,
+            initial_noise_only_duration={"min": 0.5, "max": 3.0},
+            snrs={"min": 5.0, "max": 25.0},
+            source_power_range=20.0,
+            activity_mode="conversational",
+        )
+        gen_a = _ConvTestGen(
+            id="conv_a_train",
+            num_scenarios=120,
+            transform=tf,
+            sampling_frequency=fs,
+            generation_config=conv_cfg,
+            source_dbs={"mock": src_db},
+            rir_db=None,
+            noise_db=None,
+            seed=777,
+            acc_device=torch.device("cpu"),
+        )
+        gen_b = _ConvTestGen(
+            id="conv_b_train",
+            num_scenarios=5,
+            transform=tf,
+            sampling_frequency=fs,
+            generation_config=conv_cfg,
+            source_dbs={"mock": src_db},
+            rir_db=None,
+            noise_db=None,
+            seed=777,
+            acc_device=torch.device("cpu"),
+        )
+
+        # Exact deterministic seed reproducibility on pattern metadata & events
+        for idx in range(5):
+            assert gen_a.scenarios[idx]["initial_floors"] == gen_b.scenarios[idx]["initial_floors"]
+            assert gen_a.scenarios[idx]["turn_duration_median_s"] == gen_b.scenarios[idx]["turn_duration_median_s"]
+            ev_a = [(round(e["time"], 6), e["type"], e["source_id"]) for e in gen_a.scenarios[idx]["activity_pattern"]]
+            ev_b = [(round(e["time"], 6), e["type"], e["source_id"]) for e in gen_b.scenarios[idx]["activity_pattern"]]
+            assert ev_a == ev_b
+
+        k_counts = np.zeros(5, dtype=np.int64)
+        win_ev_rates: list[float] = []
+        n_frames = 12000
+
+        for sc in gen_a.scenarios:
+            assert sc["activity_mode"] == "conversational"
+            assert 1 <= int(sc["initial_floors"]) <= 4
+            assert 2.5 - 1e-6 <= float(sc["turn_duration_median_s"]) <= 15.0 + 1e-6
+            assert int(sc["num_episodes"]) >= 4
+
+            ev_log = sc["activity_pattern"]
+            by_spk: dict[str, list[float]] = {f"Spk_{i}": [] for i in range(4)}
+            for ev in ev_log:
+                assert {"time", "type", "source", "source_id", "num_sources", "active_sources"} <= set(ev.keys())
+                by_spk[str(ev["source_id"])].append(float(ev["time"]))
+
+            k_trace = np.zeros(n_frames, dtype=np.int16)
+            for sid, ts in by_spk.items():
+                ts.sort()
+                if len(ts) % 2 != 0:
+                    ts.append(120.0)
+                intervals = [(ts[j], ts[j + 1]) for j in range(0, len(ts), 2)]
+                for j, (t0, t1) in enumerate(intervals):
+                    assert (t1 - t0) >= 0.25 - 1e-5, f"Turn too short in {sid}: {t1 - t0}"
+                    if j + 1 < len(intervals):
+                        assert (intervals[j + 1][0] - t1) >= 0.35 - 1e-5, "Same-speaker gap < 0.35s"
+                    i0 = max(0, min(n_frames, int(round(t0 * 100))))
+                    i1 = max(i0, min(n_frames, int(round(t1 * 100))))
+                    k_trace[i0:i1] += 1
+
+            k_clamped = np.minimum(k_trace, 4)
+            for k in range(5):
+                k_counts[k] += int(np.sum(k_clamped == k))
+            for w0 in (0, 6000):
+                kw = k_clamped[w0 : w0 + 6000]
+                win_ev_rates.append(float(np.sum(kw[1:] != kw[:-1])))
+
+        shares = 100.0 * k_counts / max(1, int(k_counts.sum()))
+        ev_arr = np.asarray(win_ev_rates, dtype=np.float64)
+        med_ev = float(np.median(ev_arr))
+        pct_lt20 = 100.0 * float(np.mean(ev_arr < 20.0))
+
+        assert shares[0] >= 3.0 and shares[1] >= 25.0 and shares[2] >= 22.0
+        assert shares[3] >= 12.0 and shares[4] >= 3.5
+        assert 18.0 <= med_ev <= 40.0, f"Unexpected median event rate: {med_ev}"
+        assert pct_lt20 >= 15.0, f"Low-transition tail <20/min too sparse: {pct_lt20:.1f}%"
+
+        # Fallback to random_walk and strict validation of invalid activity_mode
+        rw_cfg = ScenarioGenerationConfig(
+            max_sources=4,
+            signal_lengths=20.0,
+            initial_noise_only_duration={"min": 0.5, "max": 1.0},
+            snrs={"min": 5.0, "max": 25.0},
+            source_power_range=20.0,
+            activity_mode="random_walk",
+        )
+        gen_rw = _ConvTestGen(
+            id="rw_train",
+            num_scenarios=2,
+            transform=tf,
+            sampling_frequency=fs,
+            generation_config=rw_cfg,
+            source_dbs={"mock": src_db},
+            rir_db=None,
+            noise_db=None,
+            seed=7,
+            acc_device=torch.device("cpu"),
+        )
+        assert gen_rw.scenarios[0]["activity_mode"] == "random_walk"
+
+        bad_cfg = ScenarioGenerationConfig(
+            max_sources=4,
+            signal_lengths=20.0,
+            initial_noise_only_duration=0.5,
+            snrs=15.0,
+            source_power_range=0.0,
+            activity_mode="invalid_mode",
+        )
+        try:
+            _ConvTestGen(
+                id="bad_train",
+                num_scenarios=1,
+                transform=tf,
+                sampling_frequency=fs,
+                generation_config=bad_cfg,
+                source_dbs={"mock": src_db},
+                rir_db=None,
+                noise_db=None,
+                seed=7,
+                acc_device=torch.device("cpu"),
+            )
+            raise AssertionError("Expected ValueError for invalid activity_mode")
+        except ValueError:
+            pass
+    _ = py_random
+
+
 def main() -> None:
     """Runs all B1-B6 and BRUDEX per-reverb verification tests."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -1584,6 +1876,8 @@ def main() -> None:
         ("Post-Audit Edge Cases & Interactions", test_post_audit_edge_cases_and_interactions),
         ("Phase 1 Configs, Gaussian SIR & BRUDEX 3D Coords", test_phase1_configs_gaussian_sir_and_brudex_3d_coords),
         ("Stratified Reverb & Eval Mic/Sub-Array Quotas", test_stratified_reverb_and_eval_mic_quotas),
+        ("P2-1a Clean Silence Compression & Gap Closing", test_p2_1a_close_short_gaps_and_collar_silence_compression),
+        ("P2-1b Simplified Conversational Turn Generator", test_p2_1b_simplified_conversational_turn_generator),
     ]
     for name, fn in tests:
         log.info(f"Running {name}...")

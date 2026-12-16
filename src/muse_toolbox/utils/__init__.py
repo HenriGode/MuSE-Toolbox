@@ -47,7 +47,13 @@ from muse_toolbox.utils.dsp import (
     coherenceMatrix, gmsc, smoothCovarianceMatrix, smoothCovarianceMatrix_conv, wdo, windowedCovarianceMatrix,
     computeSNR, compute_power, compute_rms, normalize_components,
     covarianceSubtraction, covarianceWhitening, noise_subtraction, noise_whitening, noise_whitening_4_BOP, noise_whitening_noncholesky, noise_whitening_robust,
-    gerkmannSPP_STFT, plot_vad_debug, vad_opt_fast_gen, vad_opt_original, vad_opt_slow,
+    gerkmannSPP_STFT,
+    plot_vad_debug,
+    vad_opt_fast_gen,
+    vad_opt_original,
+    vad_opt_slow,
+    close_short_gaps_1d,
+    compress_clean_silences,
     plot_coherence, plot_phaseogram, plot_spectrogram
 )
 from muse_toolbox.utils.audio_utils import load_audio
@@ -71,7 +77,9 @@ __all__ = [
     "check_all_elements_equal",
     "check_broadcastable",
     "circularPositions",
+    "close_short_gaps_1d",
     "coherenceMatrix",
+    "compress_clean_silences",
     "complex_angle",
     "compute_power",
     "compute_rms",

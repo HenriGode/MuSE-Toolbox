@@ -1058,6 +1058,7 @@ Finally, the \gls{AMI} dataset consists of real-world acoustic recordings captur
 \end{table*}
 
 \subsection{Synthetic Dataset}
+\label{sec:synthetic_dataset}
 
 To provide sufficient training data and to analyze the impact of array geometry and channel count on the performance of the models,
 randomized synthetic datasets are constructed.
@@ -1079,14 +1080,13 @@ The acoustic scenarios are constructed using clean speech from all available spe
 in the LibriSpeech corpus~\cite{panayotov2015librispeech} within each split:
 Specifically, all $921$ speakers from \texttt{train-clean-360} for training,
 all $40$ speakers from \texttt{dev-clean} for validation, and all $40$ speakers from \texttt{test-clean} for testing, concatenating each speaker's chronologically ordered chapters into a continuous stream sliced from a uniform random starting offset (with a \SI{10}{\milli\second} half-Hann wrap-around crossfade when needed).
-Each synthetic dataset comprises $8400$ training scenarios (\SI{140}{\hour}, matching the \SI{135.4}{\hour} augmented training epoch of \gls{AMI}), $600$ validation scenarios (\SI{10}{\hour}), and $600$ testing scenarios (\SI{10}{\hour}), each with a duration of \SI{60.0}{\second} and featuring up to $4$ conversational partners.
-The speakers randomly start and stop talking, creating highly overlapping speech.
-A scenario begins with a short period containing only background noise,
-lasting between \SI{0.5}{\second} and \SI{3.0}{\second}, before the speakers begin their conversation.
-The onset and offset of speech for each conversational partner occur at random intervals,
-with the duration between any two consecutive conversational events uniformly sampled
-between \SI{0.05}{\second} and \SI{10.0}{\second}. This dynamic
-continuously alters the number of concurrently active speakers throughout the scenario.
+To prevent uncoordinated intra-sentence pauses in audiobook recordings from causing spurious mid-turn dropouts, internal silences are compressed by applying the \SI{-30}{\decibel} energy threshold after \SI{80}{\hertz} high-pass filtering (normalized to the 99.9th amplitude percentile), retaining a symmetric \SI{50}{\milli\second} protective collar around every active speech run, and splicing disjoint islands with a \SI{10}{\milli\second} half-Hann crossfade.
+Each synthetic dataset comprises $4200$ training scenarios (\SI{140}{\hour}, matching the \SI{135.4}{\hour} augmented training epoch of \gls{AMI}), $300$ validation scenarios (\SI{10}{\hour}), and $300$ testing scenarios (\SI{10}{\hour}), each with a duration of \SI{120.0}{\second} and $4$ conversational partners.
+Following an initial noise-only segment uniformly sampled between \SI{0.5}{\second} and \SI{3.0}{\second}, each recording progresses through consecutive episodes of duration uniformly drawn from $[15.0, 30.0]\,\si{\second}$ across which the $4$ speakers are partitioned as evenly as possible into $F \in \{1, 2, 3, 4\}$ concurrent conversational floors (ranging from one four-speaker group discussion at $F = 1$ and two parallel dyads at $F = 2$ up to four independent speakers at $F = 4$).
+The initial floor count $F$ is drawn uniformly from $\{1, 2, 3, 4\}$ and updated at each episode boundary by retaining $F$ with probability $0.5$ or stepping by $\pm 1$ (clamped to $\{1, 2, 3, 4\}$ and reshuffling speaker assignments) with probability $0.5$, while allowing ongoing turns to complete naturally without artificial truncation.
+For each scenario, a characteristic median turn duration is drawn log-uniformly from $[2.5, 15.0]\,\si{\second}$, around which individual speaker turns inside each floor follow a log-normal distribution with log-space standard deviation $\sigma_{\ln} = 1.0$, bounded below by a minimum turn duration of \SI{0.25}{\second} and a minimum same-speaker inter-turn gap of \SI{0.35}{\second}.
+Within multi-speaker floors ($F \le 3$), turn transitions between alternating speakers occur with probability $0.5$ as overlapping handoffs (onset lead sampled log-normally with median \SI{0.5}{\second}, $\sigma_{\ln} = 1.0$, capped at \SI{80}{\percent} of the current turn) and with probability $0.5$ as pause-separated gaps (median \SI{1.5}{\second}, $\sigma_{\ln} = 1.0$, also applied between turns of single-speaker floors), while during turns exceeding \SI{1.0}{\second} a co-participant utters a brief overlapping backchannel (log-normal duration, median \SI{0.5}{\second}, $\sigma_{\ln} = 0.5$) with probability $0.5$.
+This coupled-floor turn-taking process continuously varies both active speaker counts and conversation pace while preserving realistic calm monologue intervals alongside dense multi-speaker overlap.
 In three-dimensional room placement, each horizontal planar microphone array is positioned randomly with a minimum wall clearance of \SI{0.5}{\meter} and an array height uniformly sampled between \SI{0.70}{\meter} and \SI{2.20}{\meter} (spanning tabletop to ceiling placements), while speaker heights are uniformly sampled between \SI{1.10}{\meter} and \SI{1.80}{\meter} (spanning seated to standing speakers).
 For these synthetic datasets, the speakers maintain a minimum distance of \SI{0.5}{\meter}
 from each other, the room walls, and every individual microphone, and are separated by a minimum azimuth
@@ -1106,10 +1106,7 @@ The dummy head (G.R.A.S.\ KEMAR 45 BM) is equipped with binaural \gls{BTE} heari
 featuring a front and rear microphone on each ear (\SI{15.2}{\milli\meter} horizontal front-to-rear spacing with a \SI{4.7}{\milli\meter} vertical step along the curved shell, yielding \SI{15.9}{\milli\meter} three-dimensional spacing at \SI{25.0}{\milli\meter} and \SI{20.3}{\milli\meter} above the inter-aural axis and \SI{16.0}{\centi\meter} inter-aural \gls{BTE} breadth),
 as well as left and right in-ear microphones positioned within the ear canals (\SI{14.3}{\centi\meter} KEMAR inter-aural bitragion breadth on the horizontal reference plane), yielding $6$ head-mounted microphones in total.
 
-Similar to the synthetic datasets, the dynamic acoustic scenarios comprise $8400$ training, $600$ validation, and $600$ testing scenes generated
-using clean speech from the LibriSpeech corpus~\cite{panayotov2015librispeech},
-utilizing the exact same stochastic conversational dynamic
-to simulate up to $4$ concurrently active speakers over a duration of \SI{60.0}{\second}.
+Similar to the synthetic datasets, the dynamic acoustic scenarios comprise $4200$ training (\SI{140}{\hour}), $300$ validation (\SI{10}{\hour}), and $300$ testing (\SI{10}{\hour}) scenes generated using the silence-compressed LibriSpeech speaker streams and coupled-floor conversational turn-taking process of~\Cref{sec:synthetic_dataset} with $4$ conversational partners over a duration of \SI{120.0}{\second}.
 Analogously to Rand10 and Rand2-10, two \gls{BRUDEX} dataset configurations are defined in \Cref{tab:datasets_overview}:
 \acrshort{BRUDEX}6 utilizes all $M = 6$ dummy-head microphones simultaneously, ensuring consistent head-shadowed \gls{SNR} and \gls{SIR} calibration across both ears;
 and \acrshort{BRUDEX}2-6 dynamically subsamples $M \in \{2, \ldots, 6\}$ microphones from the \acrshort{BRUDEX}6 scenarios with uniform probability $1/5$ per microphone count, drawing an $M$-microphone subset uniformly at random per chunk during training and deterministically via joint stratified quota allocation across reverberation conditions and microphone counts once per recording during validation and testing (guaranteeing equal scenario counts within at most $\pm 1$ scenario both marginally and within every reverberation condition) while preserving ascending microphone index order.

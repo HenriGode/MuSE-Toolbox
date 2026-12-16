@@ -37,6 +37,8 @@ from muse_toolbox.utils.dsp.transforms import (
     slice2frames,
 )
 from muse_toolbox.utils.dsp.vad_spp import (
+    close_short_gaps_1d,
+    compress_clean_silences,
     gerkmannSPP_STFT,
     plot_vad_debug,
     vad_opt_fast_gen,
@@ -60,7 +62,9 @@ __all__ = [
     "calc_beam_pattern",
     "calculate_t60",
     "circularPositions",
+    "close_short_gaps_1d",
     "coherenceMatrix",
+    "compress_clean_silences",
     "computeSNR",
     "compute_power",
     "compute_rms",

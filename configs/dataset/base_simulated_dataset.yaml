@@ -4,7 +4,7 @@
 defaults:
   - base_dataset
 
-num_scenarios: [8400, 600, 600] # 140 h train (matching AMI 135.4 h aug. epoch) / 10 h val / 10 h test at 60.0 s/scenario
+num_scenarios: [4200, 300, 300] # 140 h train (matching AMI 135.4 h aug. epoch) / 10 h val / 10 h test at 120.0 s/scenario
 clean_speech_databases:
   Librispeech:
     class: LibrispeechDatabase
@@ -13,7 +13,7 @@ clean_speech_databases:
 generation_config:
   _target_: muse_toolbox.data.ScenarioGenerationConfig
   max_sources: 4
-  signal_lengths: 60.0
+  signal_lengths: 120.0
   initial_noise_only_duration:
     min: 0.5
     max: 3.0
@@ -23,15 +23,35 @@ generation_config:
   source_power_range: 20.0 # Clamped to [-10.0, +10.0] dB (matching Cornell et al. / AMI augmentation)
   sir_std: 4.0 # Zero-centered Gaussian N(0, 4^2) dB clamped to [-10.0, +10.0] dB
   sir_zero_mean: True
-  time_between_events:
+  time_between_events: # Used only when activity_mode="random_walk" or fix_seglen=True
     min: 0.05
     max: 10.0
   activations_only: False
-  remove_silence: False
+  remove_silence: True
   vad_threshold2select_clean_speech: -30
-  bridge_clean_speech_gaps: 0.25
+  clean_speech_collar_s: 0.05 # 50 ms protective collar around -30 dB active speech runs
+  clean_speech_crossfade_s: 0.01 # 10 ms half-Hann crossfade inside quiet collars
+  bridge_clean_speech_gaps: 0.25 # Legacy compatibility parameter
   vad_threshold2define_oracle: -30
   neglect_silence4oracle_sa: 0.25
+  activity_mode: "conversational" # "conversational" | "random_walk"
+  episode_duration:
+    min: 15.0
+    max: 30.0
+  episode_stay_prob: 0.5
+  turn_duration_median:
+    min: 2.5
+    max: 15.0
+  turn_duration_log_std: 1.0
+  handoff_overlap_prob: 0.5
+  handoff_overlap_median_s: 0.5
+  handoff_gap_median_s: 1.5
+  handoff_log_std: 1.0
+  backchannel_prob: 0.5
+  backchannel_median_s: 0.5
+  backchannel_log_std: 0.5
+  min_turn_duration_s: 0.25 # Aligned with neglect_silence4oracle_sa (0.25 s)
+  min_same_speaker_gap_s: 0.35 # > 0.25 s so distinct turns of one speaker never merge
   fix_seglen: False
   save_signal_components: False # We do not store signals components as we want to save disk space and do not need them for the source counting task
   compute_oracle_rtfs: False # Skip 100s white-noise RTF eigendecomposition for source counting

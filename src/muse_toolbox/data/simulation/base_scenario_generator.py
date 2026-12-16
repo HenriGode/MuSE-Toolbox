@@ -3,6 +3,7 @@ import math
 import random
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +19,8 @@ from muse_toolbox.data.simulation.scenario_generation import identify_segments
 from muse_toolbox.utils import (
     STFTtransform,
     calculate_t60,
+    close_short_gaps_1d,
+    compress_clean_silences,
     convolve_clean2microphone,
     db2amp,
     load_audio,
@@ -42,14 +45,30 @@ class ScenarioGenerationConfig:
     initial_noise_only_duration: float | list[float] | tuple[float, float] | Any
     snrs: float | list[float] | tuple[float, float] | Any
     source_power_range: float
-    time_between_events: float | list[float] | tuple[float, float] | Any
-    fix_seglen: bool
-    activations_only: bool
-    remove_silence: bool
-    neglect_silence4oracle_sa: float
-    bridge_clean_speech_gaps: float
-    vad_threshold2define_oracle: float
-    vad_threshold2select_clean_speech: float
+    time_between_events: float | list[float] | tuple[float, float] | Any = (0.05, 10.0)
+    fix_seglen: bool = False
+    activations_only: bool = False
+    remove_silence: bool = True
+    neglect_silence4oracle_sa: float = 0.25
+    bridge_clean_speech_gaps: float = 0.25
+    vad_threshold2define_oracle: float = -30.0
+    vad_threshold2select_clean_speech: float = -30.0
+    clean_speech_collar_s: float = 0.05
+    clean_speech_crossfade_s: float = 0.01
+    activity_mode: str = "conversational"
+    episode_duration: float | list[float] | tuple[float, float] | Any = (15.0, 30.0)
+    episode_stay_prob: float = 0.5
+    turn_duration_median: float | list[float] | tuple[float, float] | Any = (2.5, 15.0)
+    turn_duration_log_std: float = 1.0
+    handoff_overlap_prob: float = 0.5
+    handoff_overlap_median_s: float = 0.5
+    handoff_gap_median_s: float = 1.5
+    handoff_log_std: float = 1.0
+    backchannel_prob: float = 0.5
+    backchannel_median_s: float = 0.5
+    backchannel_log_std: float = 0.5
+    min_turn_duration_s: float = 0.25
+    min_same_speaker_gap_s: float = 0.35
     save_signal_components: bool = True
     compute_oracle_rtfs: bool = True
     save_rirs: bool = True
@@ -322,39 +341,223 @@ class BaseScenarioGenerator(Dataset, ABC):
             
         return scenarios
 
-    def _generate_activation_pattern(
-        self, sources: list[dict[str, Any]], max_sources: int, scenario_params: dict[str, Any]
-    ) -> tuple[list[dict[str, Any]], float]:
-        """Generates the dynamic activation pattern for a scenario.
+    @staticmethod
+    def _extract_positive_bounds(param: Any, param_name: str) -> tuple[float, float]:
+        """Extracts validated positive ``(low, high)`` bounds from a config value.
 
         Args:
-            sources (List[Dict[str, Any]]): Available sources.
-            max_sources (int): Maximum active sources.
-            scenario_params (Dict[str, Any]): Parameters for the scenario.
+            param (Any): Scalar float/int, 2-element sequence, or ``{min, max}`` mapping.
+            param_name (str): Parameter name for contextual validation error messages.
 
         Returns:
-            Tuple[List[Dict[str, Any]], float]: Event log and final current time.
+            tuple[float, float]: Ordered positive bounds ``(low, high)``.
+
+        Raises:
+            ValueError: If bounds are non-positive, non-finite, or inverted.
         """
-        event_log = []
+        if isinstance(param, Mapping) and "min" in param and "max" in param:
+            low = float(param["min"])
+            high = float(param["max"])
+        elif hasattr(param, "__iter__") and not isinstance(param, (str, bytes)):
+            vals = [float(v) for v in param]
+            if len(vals) == 1:
+                low = high = vals[0]
+            elif len(vals) == 2:
+                low, high = vals[0], vals[1]
+            else:
+                raise ValueError(
+                    f"{param_name} must be scalar, pair, or {{min, max}}, got {param!r}."
+                )
+        else:
+            low = high = float(param)
+
+        if not (math.isfinite(low) and math.isfinite(high)) or low <= 0.0 or low > high:
+            raise ValueError(
+                f"{param_name} requires 0 < min <= max, got ({low}, {high})."
+            )
+        return low, high
+
+    @staticmethod
+    def _sample_log_normal(
+        median_val: float, log_std: float, min_val: float = 0.0
+    ) -> float:
+        """Samples a Log-Normal variate parameterized by median and log-space std.
+
+        Args:
+            median_val (float): Median scale parameter in the linear domain.
+            log_std (float): Standard deviation in log-space.
+            min_val (float, optional): Lower clamp bound. Defaults to ``0.0``.
+
+        Returns:
+            float: Sampled Log-Normal variate clamped at ``min_val``.
+        """
+        val = float(median_val) * math.exp(random.gauss(0.0, float(log_std)))
+        return max(float(min_val), val)
+
+    @staticmethod
+    def _try_add_speaker_interval(
+        tracks: dict[str, list[tuple[float, float]]],
+        sid: str,
+        t0: float,
+        t1: float,
+        duration_s: float,
+        min_gap_s: float,
+        min_dur_s: float,
+    ) -> bool:
+        """Inserts ``[t0, t1)`` if >= ``min_dur_s`` and separated by >= ``min_gap_s``.
+
+        Args:
+            tracks (dict[str, list[tuple[float, float]]]): Per-speaker interval lists.
+            sid (str): Source identifier key into ``tracks``.
+            t0 (float): Proposed start time in seconds.
+            t1 (float): Proposed end time in seconds.
+            duration_s (float): Total scenario duration in seconds.
+            min_gap_s (float): Minimum required separation between same-speaker turns.
+            min_dur_s (float): Minimum accepted turn duration in seconds.
+
+        Returns:
+            bool: ``True`` if the interval was valid and inserted, ``False`` otherwise.
+        """
+        t_start = max(0.0, float(t0))
+        t_end = min(float(duration_s), float(t1))
+        if t_end - t_start < float(min_dur_s):
+            return False
+        for existing_start, existing_end in tracks[sid]:
+            if not (t_end + min_gap_s <= existing_start or t_start >= existing_end + min_gap_s):
+                return False
+        tracks[sid].append((t_start, t_end))
+        tracks[sid].sort()
+        return True
+
+    def _run_conversational_floor(
+        self,
+        tracks: dict[str, list[tuple[float, float]]],
+        group_sids: list[str],
+        t_start: float,
+        t_stop: float,
+        turn_median_s: float,
+        duration_s: float,
+    ) -> None:
+        """Schedules speech turns inside one conversational floor until ``t_stop``.
+
+        Ongoing turns finish naturally rather than being truncated at episode boundaries,
+        so floor changes introduce zero artificial turn-chopping artifacts.
+
+        Args:
+            tracks (dict[str, list[tuple[float, float]]]): Mutable per-speaker intervals.
+            group_sids (list[str]): Source IDs sharing this conversational floor.
+            t_start (float): Earliest allowed onset time for this floor in seconds.
+            t_stop (float): Episode end boundary after which new turns cease starting.
+            turn_median_s (float): Scenario characteristic median turn duration in seconds.
+            duration_s (float): Total scenario duration in seconds.
+        """
+        cfg = self.config
+        min_turn_dur = float(cfg.min_turn_duration_s)
+        min_gap = float(cfg.min_same_speaker_gap_s)
+        t = t_start
+
+        if len(group_sids) == 1:
+            sid = group_sids[0]
+            while t < min(t_stop, duration_s - min_turn_dur):
+                dur = self._sample_log_normal(
+                    turn_median_s, float(cfg.turn_duration_log_std), min_val=min_turn_dur
+                )
+                t_end = min(duration_s, t + dur)
+                self._try_add_speaker_interval(
+                    tracks, sid, t, t_end, duration_s, min_gap, min_turn_dur
+                )
+                gap = self._sample_log_normal(
+                    float(cfg.handoff_gap_median_s),
+                    float(cfg.handoff_log_std),
+                    min_val=min_gap,
+                )
+                t = t_end + gap
+            return
+
+        cur_sid = random.choice(group_sids)
+        while t < min(t_stop, duration_s - min_turn_dur):
+            dur = self._sample_log_normal(
+                turn_median_s, float(cfg.turn_duration_log_std), min_val=min_turn_dur
+            )
+            t_end = min(duration_s, t + dur)
+            if t_end - t < min_turn_dur:
+                break
+            self._try_add_speaker_interval(
+                tracks, cur_sid, t, t_end, duration_s, min_gap, min_turn_dur
+            )
+            others = [sid for sid in group_sids if sid != cur_sid]
+            span = t_end - t
+            if others and span > 1.0 and random.random() < float(cfg.backchannel_prob):
+                bc_sid = random.choice(others)
+                bc_t0 = random.uniform(t + 0.20, max(t + 0.25, t_end - 0.15))
+                bc_dur = self._sample_log_normal(
+                    float(cfg.backchannel_median_s),
+                    float(cfg.backchannel_log_std),
+                    min_val=min_turn_dur,
+                )
+                self._try_add_speaker_interval(
+                    tracks,
+                    bc_sid,
+                    bc_t0,
+                    min(t_end, bc_t0 + bc_dur),
+                    duration_s,
+                    min_gap,
+                    min_turn_dur,
+                )
+
+            if random.random() < float(cfg.handoff_overlap_prob):
+                ov = min(
+                    0.8 * span,
+                    self._sample_log_normal(
+                        float(cfg.handoff_overlap_median_s), float(cfg.handoff_log_std)
+                    ),
+                )
+                dt = -ov
+            else:
+                dt = self._sample_log_normal(
+                    float(cfg.handoff_gap_median_s), float(cfg.handoff_log_std)
+                )
+
+            if others:
+                cur_sid = random.choice(others)
+            t = t_end + dt
+
+    def _generate_random_walk_activation_pattern(
+        self,
+        sources: list[dict[str, Any]],
+        max_sources: int,
+        scenario_params: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], float]:
+        """Generates the legacy uniform random-walk activation pattern.
+
+        Args:
+            sources (list[dict[str, Any]]): Available sources.
+            max_sources (int): Maximum active sources.
+            scenario_params (dict[str, Any]): Parameters for the scenario.
+
+        Returns:
+            tuple[list[dict[str, Any]], float]: Event log and final current time.
+        """
+        event_log: list[dict[str, Any]] = []
         available_sources = list(sources)
-        active_sources = []
+        active_sources: list[dict[str, Any]] = []
 
         if max_sources > len(sources):
             max_sources = len(sources)
 
         current_time = sample_parameter(self.config.initial_noise_only_duration)
         tbe = self.config.time_between_events
-        if hasattr(tbe, "keys") and "min" in tbe: # type: ignore
-            min_tbe = tbe["min"] # type: ignore
+        if hasattr(tbe, "keys") and "min" in tbe:  # type: ignore[arg-type]
+            min_tbe = tbe["min"]  # type: ignore[index]
         elif hasattr(tbe, "__iter__") and not isinstance(tbe, str):
-            min_tbe = min(tbe) # type: ignore
+            min_tbe = min(tbe)  # type: ignore[arg-type]
         else:
-            min_tbe = float(tbe) # type: ignore
-            
+            min_tbe = float(tbe)  # type: ignore[arg-type]
+
         max_event_time = scenario_params["signal_length"] - min_tbe
 
         while current_time < max_event_time:
-            possible_actions = []
+            possible_actions: list[str] = []
             if len(active_sources) < max_sources and available_sources:
                 possible_actions.append("activation")
             if active_sources and not self.config.activations_only:
@@ -389,8 +592,175 @@ class BaseScenarioGenerator(Dataset, ABC):
                 current_time += scenario_params["fixed_time_between_events"]
             else:
                 current_time += sample_parameter(self.config.time_between_events)
-                
+
         return event_log, current_time
+
+    def _generate_conversational_activation_pattern(
+        self,
+        sources: list[dict[str, Any]],
+        max_sources: int,
+        scenario_params: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], float]:
+        """Generates a coupled-floor conversational turn-taking activation pattern.
+
+        Partitions participants across ``F in {1, ..., K}`` concurrent conversational
+        floors that evolve across ``[15, 30] s`` episodes via ``+-1`` random-walk steps,
+        with log-normal turn durations around a per-scenario tempo and equal-probability
+        overlap/gap handoffs and backchannels.
+
+        Args:
+            sources (list[dict[str, Any]]): Available speaker entries for the scenario.
+            max_sources (int): Maximum number of participants to schedule.
+            scenario_params (dict[str, Any]): Scenario metadata dictionary (mutated in-place
+                to store ``initial_floors``, ``turn_duration_median_s``, and ``num_episodes``).
+
+        Returns:
+            tuple[list[dict[str, Any]], float]: Chronological event log and total duration.
+        """
+        duration_s = float(scenario_params["signal_length"])
+        k_participants = min(int(max_sources), len(sources))
+        if k_participants <= 0 or duration_s <= 0.0:
+            scenario_params["initial_floors"] = 0
+            scenario_params["turn_duration_median_s"] = 0.0
+            scenario_params["num_episodes"] = 0
+            return [], 0.0
+
+        participant_sources = (
+            random.sample(list(sources), k_participants)
+            if k_participants < len(sources)
+            else list(sources)
+        )
+        source_by_id = {str(src["id"]): src for src in participant_sources}
+        source_ids = list(source_by_id.keys())
+        tracks: dict[str, list[tuple[float, float]]] = {sid: [] for sid in source_ids}
+
+        tm_low, tm_high = self._extract_positive_bounds(
+            self.config.turn_duration_median, "turn_duration_median"
+        )
+        turn_median_s = (
+            tm_low
+            if tm_low == tm_high
+            else math.exp(random.uniform(math.log(tm_low), math.log(tm_high)))
+        )
+        ep_low, ep_high = self._extract_positive_bounds(
+            self.config.episode_duration, "episode_duration"
+        )
+
+        num_floors = random.randint(1, len(source_ids))
+        initial_floors = num_floors
+        shuffled = list(source_ids)
+        random.shuffle(shuffled)
+        t_ep = float(sample_parameter(self.config.initial_noise_only_duration))
+        num_episodes = 0
+
+        while t_ep < duration_s - 0.5:
+            num_episodes += 1
+            ep_len = random.uniform(ep_low, ep_high)
+            t_next = min(duration_s, t_ep + ep_len)
+            groups = [shuffled[i::num_floors] for i in range(num_floors)]
+
+            for g_idx, grp in enumerate(groups):
+                latest_busy = max(
+                    (tracks[sid][-1][1] for sid in grp if tracks[sid]), default=0.0
+                )
+                stagger = (
+                    random.uniform(0.0, 2.0)
+                    if (latest_busy == 0.0 and g_idx > 0)
+                    else 0.0
+                )
+                t_floor = max(t_ep, latest_busy) + stagger
+                self._run_conversational_floor(
+                    tracks=tracks,
+                    group_sids=grp,
+                    t_start=t_floor,
+                    t_stop=t_next,
+                    turn_median_s=turn_median_s,
+                    duration_s=duration_s,
+                )
+
+            t_ep = t_next
+            if len(source_ids) > 1 and random.random() >= float(self.config.episode_stay_prob):
+                num_floors = max(
+                    1, min(len(source_ids), num_floors + random.choice([-1, 1]))
+                )
+                random.shuffle(shuffled)
+
+        # Convert per-speaker intervals to chronological event_log (-1 before +1 on ties)
+        raw_boundaries: list[tuple[float, int, str]] = []
+        for sid, intervals in tracks.items():
+            for t_on, t_off in intervals:
+                raw_boundaries.append((float(t_on), 1, sid))
+                if t_off < duration_s - 1e-6:
+                    raw_boundaries.append((float(t_off), -1, sid))
+        raw_boundaries.sort(key=lambda item: (item[0], item[1]))
+
+        active_ids: list[str] = []
+        event_log: list[dict[str, Any]] = []
+        for t_ev, ev_type, sid in raw_boundaries:
+            if ev_type == 1 and sid not in active_ids:
+                active_ids.append(sid)
+            elif ev_type == -1 and sid in active_ids:
+                active_ids.remove(sid)
+            else:
+                continue
+            event_log.append(
+                {
+                    "time": t_ev,
+                    "type": ev_type,
+                    "source": source_by_id[sid],
+                    "source_id": sid,
+                    "num_sources": len(active_ids),
+                    "active_sources": [source_by_id[a_sid] for a_sid in active_ids],
+                }
+            )
+
+        scenario_params["initial_floors"] = int(initial_floors)
+        scenario_params["turn_duration_median_s"] = float(turn_median_s)
+        scenario_params["num_episodes"] = int(num_episodes)
+        return event_log, duration_s
+
+    def _generate_activation_pattern(
+        self, sources: list[dict[str, Any]], max_sources: int, scenario_params: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], float]:
+        """Dispatches activation pattern generation based on ``config.activity_mode``.
+
+        Args:
+            sources (list[dict[str, Any]]): Available sources.
+            max_sources (int): Maximum active sources.
+            scenario_params (dict[str, Any]): Parameters for the scenario.
+
+        Returns:
+            tuple[list[dict[str, Any]], float]: Event log and final time/duration.
+
+        Raises:
+            ValueError: If ``config.activity_mode`` is not ``"conversational"`` or
+                ``"random_walk"``.
+        """
+        mode = str(self.config.activity_mode).lower()
+        if mode not in {"conversational", "random_walk"}:
+            raise ValueError(
+                f"Unknown activity_mode '{self.config.activity_mode}'. "
+                "Expected 'conversational' or 'random_walk'."
+            )
+
+        if (
+            mode == "random_walk"
+            or bool(self.config.fix_seglen)
+            or bool(self.config.activations_only)
+        ):
+            scenario_params["activity_mode"] = "random_walk"
+            return self._generate_random_walk_activation_pattern(
+                sources=sources,
+                max_sources=max_sources,
+                scenario_params=scenario_params,
+            )
+
+        scenario_params["activity_mode"] = "conversational"
+        return self._generate_conversational_activation_pattern(
+            sources=sources,
+            max_sources=max_sources,
+            scenario_params=scenario_params,
+        )
 
     def _convert_activity_pattern2samples(
         self, activity_pattern: list[dict[str, Any]], signal_length: float
@@ -567,24 +937,7 @@ class BaseScenarioGenerator(Dataset, ABC):
         min_gap_samples = int(
             round(float(self.config.neglect_silence4oracle_sa) * self.sampling_frequency)
         )
-        vad_dry = raw_vad.clone()
-        if min_gap_samples > 1 and total_samples > 0:
-            # Exact O(N) binary gap closing (fills internal False runs <= min_gap_samples)
-            # without max_pool1d's O(N*K) CPU overhead or artificial edge-padding smearing.
-            padded = torch.nn.functional.pad(
-                vad_dry.to(dtype=torch.int8), (1, 1), value=0
-            )
-            diffs = padded[1:] - padded[:-1]
-            run_starts = torch.nonzero(diffs == 1, as_tuple=False).squeeze(-1)
-            run_ends = torch.nonzero(diffs == -1, as_tuple=False).squeeze(-1)
-            if int(run_starts.numel()) > 1:
-                gap_starts = run_ends[:-1]
-                gap_ends = run_starts[1:]
-                fill_indices = torch.nonzero(
-                    (gap_ends - gap_starts) <= min_gap_samples, as_tuple=False
-                ).squeeze(-1)
-                for idx in fill_indices.tolist():
-                    vad_dry[int(gap_starts[idx].item()) : int(gap_ends[idx].item())] = True
+        vad_dry = close_short_gaps_1d(raw_vad, min_gap_samples)
 
         tau_dp = int(round(float(torch.argmax(torch.abs(rir), dim=-1).float().mean().item())))
         if 0 < tau_dp < total_samples:
@@ -870,48 +1223,59 @@ class BaseScenarioGenerator(Dataset, ABC):
                 remove_silence=bool(self.config.remove_silence),
                 vad_thr_db=float(self.config.vad_threshold2select_clean_speech),
                 bridge_gaps_s=float(self.config.bridge_clean_speech_gaps),
+                clean_speech_collar_s=float(self.config.clean_speech_collar_s),
+                clean_speech_crossfade_s=float(self.config.clean_speech_crossfade_s),
             )
             return speech_1d.to(self.acc_device)
 
-        concatenated_audio = []
+        all_paths = list(source_info.get("clean_speech_paths", []))
+        if not all_paths or required_samples <= 0:
+            return torch.zeros(max(0, int(required_samples)), device=self.acc_device)
+
+        concatenated_audio: list[torch.Tensor] = []
         current_length = 0
-        all_paths = source_info["clean_speech_paths"]
+        max_passes = max(4, math.ceil(required_samples / max(self.sampling_frequency, 1)) + 4)
 
-        resampler = torchaudio.transforms.Resample(
-            orig_freq=self.sampling_frequency, new_freq=self.sampling_frequency
-        )
-
-        while current_length < required_samples:
+        for _ in range(max_passes):
+            if current_length >= required_samples:
+                break
             for file_path in all_paths:
                 if current_length >= required_samples:
                     break
                 audio_tensor, sr = load_audio(file_path)
                 audio_tensor = audio_tensor.to(self.acc_device)
-                sr = int(sr)
-                if sr != self.sampling_frequency:
-                    resampler.__init__(orig_freq=sr, new_freq=self.sampling_frequency)
-                    audio_tensor = resampler(audio_tensor)
+                sr_int = int(sr)
+                if sr_int != self.sampling_frequency:
+                    audio_tensor = torchaudio.functional.resample(
+                        audio_tensor,
+                        orig_freq=sr_int,
+                        new_freq=int(self.sampling_frequency),
+                    )
+                wav_1d = audio_tensor.mean(dim=0).to(dtype=torch.float32)
 
-                if self.config.remove_silence and audio_tensor.numel() > 0:
-                    vad_mask = vad_opt_fast_gen(
-                        audio_tensor.unsqueeze(0),
-                        self.sampling_frequency,
-                        thr=self.config.vad_threshold2select_clean_speech,
-                        min_on=self.config.bridge_clean_speech_gaps,
-                        mode="highpass",
+                if self.config.remove_silence and int(wav_1d.numel()) > 0:
+                    wav_1d = compress_clean_silences(
+                        wav_1d,
+                        fs=float(self.sampling_frequency),
+                        thr_db=float(self.config.vad_threshold2select_clean_speech),
+                        collar_s=float(self.config.clean_speech_collar_s),
+                        crossfade_s=float(self.config.clean_speech_crossfade_s),
                         cutoff_freq=80.0,
-                    ).squeeze()
-                    audio_tensor = audio_tensor[:, vad_mask]
+                    )
 
-                if audio_tensor.numel() > 0:
-                    concatenated_audio.append(audio_tensor.squeeze(0))
-                    current_length += audio_tensor.shape[-1]
-                    audio_tensor = None
+                if int(wav_1d.numel()) > 0:
+                    concatenated_audio.append(wav_1d)
+                    current_length += int(wav_1d.shape[0])
 
         if not concatenated_audio:
-            return torch.zeros(required_samples)
+            return torch.zeros(required_samples, device=self.acc_device)
 
-        full_speech_signal = torch.cat(concatenated_audio)
+        full_speech_signal = torch.cat(concatenated_audio, dim=0)
+        if int(full_speech_signal.shape[0]) < required_samples:
+            full_speech_signal = torch.nn.functional.pad(
+                full_speech_signal,
+                (0, required_samples - int(full_speech_signal.shape[0])),
+            )
         return full_speech_signal[:required_samples]
 
     # --- Standard Dataset Methods ---

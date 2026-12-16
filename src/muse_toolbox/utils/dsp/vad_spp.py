@@ -1,6 +1,7 @@
 """Broadband Voice Activity Detection (VAD) and Frequency-Dependent Speech Presence Probability (SPP)"""
 
 import logging
+import math
 
 import numpy as np
 import torch
@@ -8,6 +9,197 @@ import torchaudio
 from matplotlib import pyplot as plt
 
 log = logging.getLogger(__name__)
+
+
+def close_short_gaps_1d(raw_vad: torch.Tensor, min_gap_samples: int) -> torch.Tensor:
+    """Bridges internal ``False`` silence gaps up to ``min_gap_samples`` in exact O(N) time.
+
+    Fills strictly internal ``False`` intervals separating adjacent ``True`` runs without
+    expanding or eroding active speech boundaries at the signal edges.
+
+    Args:
+        raw_vad (torch.Tensor): 1D boolean activity mask of shape ``(num_samples,)``.
+        min_gap_samples (int): Maximum silence gap duration (in samples) to bridge.
+
+    Returns:
+        torch.Tensor: 1D boolean mask of identical shape and device with short gaps closed.
+
+    Raises:
+        ValueError: If ``raw_vad`` is not a 1D tensor.
+    """
+    if raw_vad.ndim != 1:
+        raise ValueError(
+            f"close_short_gaps_1d expects a 1D tensor, got shape {tuple(raw_vad.shape)}."
+        )
+
+    mask_bool = raw_vad.to(dtype=torch.bool)
+    if int(min_gap_samples) <= 1 or int(mask_bool.numel()) == 0:
+        return mask_bool.clone()
+
+    padded = torch.nn.functional.pad(mask_bool.to(dtype=torch.int8), (1, 1), value=0)
+    diffs = padded[1:] - padded[:-1]
+    starts = torch.nonzero(diffs == 1, as_tuple=False).squeeze(-1)
+    ends = torch.nonzero(diffs == -1, as_tuple=False).squeeze(-1)
+    if int(starts.numel()) <= 1:
+        return mask_bool.clone()
+
+    gap_starts = ends[:-1]
+    gap_ends = starts[1:]
+    keep = (gap_ends - gap_starts) <= int(min_gap_samples)
+    gs = gap_starts[keep]
+    ge = gap_ends[keep]
+    if int(gs.numel()) == 0:
+        return mask_bool.clone()
+
+    delta = torch.zeros(
+        int(mask_bool.numel()) + 1, dtype=torch.int32, device=mask_bool.device
+    )
+    ones = torch.ones_like(gs, dtype=torch.int32)
+    delta.index_add_(0, gs, ones)
+    delta.index_add_(0, ge, -ones)
+    return mask_bool | (torch.cumsum(delta[:-1], dim=0) > 0)
+
+
+def _append_1d_with_crossfade(
+    segments: list[torch.Tensor],
+    new_seg: torch.Tensor,
+    crossfade_samples: int,
+) -> int:
+    """Appends a 1D audio chunk with a half-Hann equal-sum crossfade over the previous tail.
+
+    Args:
+        segments (list[torch.Tensor]): Mutable accumulator list of 1D audio tensors.
+        new_seg (torch.Tensor): Next 1D audio tensor to stitch onto ``segments``.
+        crossfade_samples (int): Nominal crossfade length in samples.
+
+    Returns:
+        int: Net number of newly added samples appended to the stream.
+    """
+    n_new = int(new_seg.shape[0])
+    if n_new == 0:
+        return 0
+    if not segments or crossfade_samples <= 0:
+        segments.append(new_seg)
+        return n_new
+
+    prev = segments[-1]
+    cf = min(int(crossfade_samples), int(prev.shape[0]) // 2, n_new // 2)
+    if cf <= 1:
+        segments.append(new_seg)
+        return n_new
+
+    theta = torch.linspace(
+        0.0, math.pi, cf, device=new_seg.device, dtype=torch.float32
+    )
+    fade_in = 0.5 * (1.0 - torch.cos(theta))
+    fade_out = 1.0 - fade_in
+    blended = prev[-cf:].to(dtype=torch.float32) * fade_out + (
+        new_seg[:cf].to(dtype=torch.float32) * fade_in
+    )
+    segments[-1] = prev[:-cf]
+    segments.append(
+        torch.cat(
+            [blended.to(dtype=prev.dtype), new_seg[cf:].to(dtype=prev.dtype)],
+            dim=0,
+        )
+    )
+    return n_new - cf
+
+
+def compress_clean_silences(
+    audio_1d: torch.Tensor,
+    fs: float = 16000.0,
+    thr_db: float = -30.0,
+    collar_s: float = 0.05,
+    crossfade_s: float = 0.01,
+    cutoff_freq: float = 80.0,
+    ref_peak: torch.Tensor | float | None = None,
+) -> torch.Tensor:
+    """Excises long dead-air silences from clean speech using protective collars and Hann crossfades.
+
+    Detects sample-level active speech runs via 80 Hz high-pass energy thresholding,
+    expands each detected run symmetrically by ``collar_s`` (preserving consonant onsets,
+    plosives, and short natural intra-phrase breath pauses), merges overlapping intervals,
+    and splices disjoint active islands with a ``crossfade_s`` half-Hann seam.
+
+    Args:
+        audio_1d (torch.Tensor): 1D clean speech waveform ``(num_samples,)``.
+        fs (float, optional): Sampling frequency in Hz. Defaults to ``16000.0``.
+        thr_db (float, optional): Energy threshold in dB relative to the 99.9th high-passed
+            amplitude percentile. Defaults to ``-30.0``.
+        collar_s (float, optional): Protective pre/post speech collar duration in seconds.
+            Defaults to ``0.05``.
+        crossfade_s (float, optional): Half-Hann crossfade duration in seconds between
+            disjoint active islands. Defaults to ``0.01``.
+        cutoff_freq (float, optional): High-pass biquad cutoff frequency in Hz. Defaults to ``80.0``.
+        ref_peak (torch.Tensor | float | None, optional): Optional external peak reference
+            amplitude (used when slicing into trailing silence of a longer utterance).
+            Defaults to ``None``.
+
+    Returns:
+        torch.Tensor: 1D float silence-compressed waveform with preserved natural micro-pauses.
+
+    Raises:
+        ValueError: If ``audio_1d`` is not a 1D tensor.
+    """
+    if audio_1d.ndim != 1:
+        raise ValueError(
+            f"compress_clean_silences expects a 1D tensor, got shape {tuple(audio_1d.shape)}."
+        )
+    n_total = int(audio_1d.numel())
+    if n_total == 0:
+        return audio_1d.clone()
+
+    hp = torchaudio.functional.highpass_biquad(
+        audio_1d.unsqueeze(0).to(dtype=torch.float32),
+        int(round(float(fs))),
+        float(cutoff_freq),
+    ).squeeze(0)
+
+    if ref_peak is not None:
+        pk = torch.as_tensor(ref_peak, dtype=hp.dtype, device=hp.device)
+    else:
+        abs_hp = torch.abs(hp)
+        max_q_elems = 16_000_000
+        if int(abs_hp.numel()) > max_q_elems:
+            step = (int(abs_hp.numel()) // max_q_elems) + 1
+            abs_hp = abs_hp[::step]
+        pk = torch.quantile(abs_hp, 0.999)
+
+    if float(pk.item()) <= 1e-8:
+        return audio_1d[:0].clone()
+
+    thr_lin = 10.0 ** (float(thr_db) / 10.0)
+    raw_vad = (hp.pow(2) / (pk.pow(2) + 1e-16)) >= thr_lin
+    padded = torch.nn.functional.pad(raw_vad.to(dtype=torch.int8), (1, 1), value=0)
+    diffs = padded[1:] - padded[:-1]
+    starts = torch.nonzero(diffs == 1, as_tuple=False).squeeze(-1)
+    ends = torch.nonzero(diffs == -1, as_tuple=False).squeeze(-1)
+    if int(starts.numel()) == 0:
+        return audio_1d[:0].clone()
+
+    collar = max(0, int(round(float(collar_s) * float(fs))))
+    cf_samples = max(0, int(round(float(crossfade_s) * float(fs))))
+
+    merged: list[tuple[int, int]] = []
+    for s_raw, e_raw in zip(starts.tolist(), ends.tolist()):
+        s_pad = max(0, int(s_raw) - collar)
+        e_pad = min(n_total, int(e_raw) + collar)
+        if merged and s_pad <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e_pad))
+        else:
+            merged.append((s_pad, e_pad))
+
+    collected: list[torch.Tensor] = []
+    for s_pad, e_pad in merged:
+        chunk = audio_1d[s_pad:e_pad]
+        if int(chunk.numel()) > 0:
+            _append_1d_with_crossfade(collected, chunk, cf_samples)
+
+    if not collected:
+        return audio_1d[:0].clone()
+    out = torch.cat(collected, dim=0) if len(collected) > 1 else collected[0]
+    return out.to(dtype=audio_1d.dtype)
 
 def vad_opt_fast_gen(
     audio: torch.Tensor,
@@ -95,30 +287,17 @@ def vad_opt_fast_gen(
 
     vad = energy_norm >= thr_lin
 
-    # 3. Gap Bridging (Morphological Closing)
+    # 3. Exact O(N) Gap Closing (bridges internal False gaps <= min_gap_samples without edge erosion)
     min_gap_samples = round(min_on * fs)
-    if min_gap_samples <= 0:
+    if min_gap_samples <= 1 or int(vad.shape[-1]) == 0:
         return vad
 
-    pad_size = min_gap_samples // 2
-    vad_float = vad.float()
-
-    # Dilation (Max Pool): Bridges gaps (fills 0s with 1s)
-    dilated = torch.nn.functional.max_pool1d(
-        vad_float, kernel_size=min_gap_samples, stride=1, padding=pad_size
-    )
-
-    # Erosion (Min Pool): Restores boundaries (shrinks 1s back)
-    # Implemented as -Max(-X)
-    closed = -torch.nn.functional.max_pool1d(
-        -dilated, kernel_size=min_gap_samples, stride=1, padding=pad_size
-    )
-
-    # Handle potential size mismatch due to padding logic
-    if closed.shape[-1] != vad.shape[-1]:
-        closed = closed[..., : vad.shape[-1]]
-
-    return closed > 0.5
+    flat_vad = vad.reshape(-1, int(vad.shape[-1]))
+    closed_rows = [
+        close_short_gaps_1d(flat_vad[row_idx], min_gap_samples)
+        for row_idx in range(int(flat_vad.shape[0]))
+    ]
+    return torch.stack(closed_rows, dim=0).reshape(vad.shape)
 
 
 def vad_opt_original(
