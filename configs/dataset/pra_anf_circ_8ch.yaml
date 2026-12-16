@@ -4,7 +4,7 @@
 defaults:
   - base_pra_anf
 
-id: "J3_PRAANF_circ_8ch_20cm_SIR10dB"
+id: "J3_PRAANF_circ_8ch"
 
 pra_anf_config:
   microphone_arrays:
@@ -14,4 +14,6 @@ pra_anf_config:
       radius: 0.1 # 10 cm radius (20 cm diameter)
       rotation: random
       restrict_rot_2_xy_plane: True
-      fix_height: 1.5
+      fix_height:
+        min: 0.70
+        max: 2.20

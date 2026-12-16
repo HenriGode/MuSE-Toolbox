@@ -1,0 +1,8 @@
+# configs/dataset/ami_8ch.yaml
+# Homogeneous 8-channel circular AMI subset (Array1 across all 3 rooms + Edinburgh Array2).
+# Shares the precomputed data/datasets/ami/ cache on disk while isolating its single-speaker index.
+
+defaults:
+  - ami
+
+only_8ch_circular: true

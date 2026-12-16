@@ -849,14 +849,14 @@ def test_tolerant_event_f1_causal_and_non_causal_modes() -> None:
 
 
 def test_ami_segments_default_and_parser_cache_invalidation(tmp_path: Path) -> None:
-    """Verifies YAML defaults ([2400, 300, 300], AMISegmentsXMLParser) and SAD cache refresh."""
+    """Verifies YAML defaults ([8400, 600, 600], AMISegmentsXMLParser) and SAD cache refresh."""
     repo_root = Path("/data4/Henri/MuSE-Toolbox")
     sim_cfg = yaml.safe_load(
         (repo_root / "configs/dataset/base_simulated_dataset.yaml").read_text(
             encoding="utf-8"
         )
     )
-    assert sim_cfg["num_scenarios"] == [2400, 300, 300]
+    assert sim_cfg["num_scenarios"] == [8400, 600, 600]
 
     ami_cfg = yaml.safe_load(
         (repo_root / "configs/dataset/ami.yaml").read_text(encoding="utf-8")
@@ -1142,29 +1142,35 @@ def test_dynamic_mic_subsampling_rand3_8_and_single_channel_expansion(
     repo_root = Path(__file__).resolve().parent.parent
     assert not (repo_root / "configs/dataset/pra_anf_circ_2-8ch.yaml").exists()
     assert not (repo_root / "configs/dataset/pra_anf_rand_2-8ch.yaml").exists()
-    assert (repo_root / "configs/dataset/pra_anf_rand_3-8ch.yaml").exists()
+    assert not (repo_root / "configs/dataset/pra_anf_rand_8ch.yaml").exists()
+    assert not (repo_root / "configs/dataset/pra_anf_rand_3-8ch.yaml").exists()
+    assert (repo_root / "configs/dataset/pra_anf_rand_10ch.yaml").exists()
+    assert (repo_root / "configs/dataset/pra_anf_rand_2-10ch.yaml").exists()
 
-    # Check Rand3-8 Hydra config points to Rand8 precomputed_id & uniform 3..8 probs
+    # Check Rand2-10 Hydra config points to Rand10 precomputed_id & uniform 2..10 probs
     GlobalHydra.instance().clear()
     with initialize_config_dir(
         config_dir=str(repo_root / "configs"), version_base=None
     ):
-        cfg_r38 = compose(
-            config_name="default", overrides=["dataset=pra_anf_rand_3-8ch"]
+        cfg_r210 = compose(
+            config_name="default", overrides=["dataset=pra_anf_rand_2-10ch"]
         )
-    assert cfg_r38.dataset.precomputed_id == "J3_PRAANF_rand_8ch_20cm_SIR10dB"
-    assert set(int(k) for k in cfg_r38.dataset.mic_count_probs.keys()) == {
+    assert cfg_r210.dataset.precomputed_id == "J3_PRAANF_rand_10ch"
+    assert set(int(k) for k in cfg_r210.dataset.mic_count_probs.keys()) == {
+        2,
         3,
         4,
         5,
         6,
         7,
         8,
+        9,
+        10,
     }
 
     fs = 16000
     transform = _make_transform(fs=fs)
-    base_dir = tmp_path / "J3_PRAANF_rand_8ch_20cm_SIR10dB"
+    base_dir = tmp_path / "J3_PRAANF_rand_10ch"
     for sp in ("train", "val", "test"):
         sp_dir = base_dir / sp
         sp_dir.mkdir(parents=True)

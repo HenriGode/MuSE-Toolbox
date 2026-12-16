@@ -1036,7 +1036,7 @@ First, the synthetic datasets are entirely simulated using geometric room acoust
 utilizing both uniform circular and randomized planar microphone arrays.
 Second, the \gls{BRUDEX} datasets are constructed using measured \glspl{RIR} and recorded ambient noise,
 captured by a dummy head equipped with \gls{BTE} and in-ear microphones.
-Finally, the \gls{AMI} dataset consists of real-world acoustic recordings captured by circular and linear microphone arrays.
+Finally, the \gls{AMI} dataset consists of real-world acoustic recordings captured by circular and linear microphone arrays, divided into the homogeneous $8$-channel circular subset \acrshort{AMI}8 and the complete heterogeneous \acrshort{AMI} corpus.
 
 \begin{table*}[hbtp]
   \centering
@@ -1047,11 +1047,12 @@ Finally, the \gls{AMI} dataset consists of real-world acoustic recordings captur
     \textbf{Dataset} & \textbf{Generation Method} & \textbf{Microphone Array Geometry} & \textbf{Microphone Count ($M$)} \\
     \midrule
     Circ8 & Simulated (Image Source \& Ray Tracing) & Uniform Circular ($r = \SI{10}{\centi\meter}$, $\SI{20}{\centi\meter}$ diameter) & $8$ \\
-    Rand8 & Simulated (Image Source \& Ray Tracing) & Randomized Planar (\SI{20}{\centi\meter} $\times$ \SI{20}{\centi\meter} square) & $8$ \\
-    Rand3-8 & Dynamic Subset of Rand8 & Randomized Planar (\SI{20}{\centi\meter} $\times$ \SI{20}{\centi\meter} square) & $3$ to $8$ \\
+    Rand10 & Simulated (Image Source \& Ray Tracing) & Randomized Planar (\SI{20}{\centi\meter} $\times$ \SI{20}{\centi\meter} square) & $10$ \\
+    Rand2-10 & Dynamic Subset of Rand10 & Randomized Planar (\SI{20}{\centi\meter} $\times$ \SI{20}{\centi\meter} square) & $2$ to $10$ \\
     \acrshort{BRUDEX}6 & Measured \glspl{RIR} \& Recorded Noise & Dummy Head (\acrshort{BTE} and In-Ear) & $6$ \\
     \acrshort{BRUDEX}2-6 & Dynamic Subset of \acrshort{BRUDEX}6 & Dummy Head (\acrshort{BTE} and In-Ear) & $2$ to $6$ \\
-    \acrshort{AMI} & Real-World Recordings & Uniform Circular ($r = \SI{10}{\centi\meter}$) \& Uniform Linear & $4$, $8$, $9$, and $10$ \\
+    \acrshort{AMI}8 & Real-World Recordings (Homogeneous Subset) & Uniform Circular ($r = \SI{10}{\centi\meter}$, $\SI{20}{\centi\meter}$ diameter) & $8$ \\
+    \acrshort{AMI} & Real-World Recordings (Complete Corpus) & Uniform Circular ($r = \SI{10}{\centi\meter}$) \& Uniform Linear ($\SI{90}{\centi\meter}$) & $4$, $8$, $9$, and $10$ \\
     \bottomrule
   \end{tabular}
 \end{table*}
@@ -1063,9 +1064,9 @@ randomized synthetic datasets are constructed.
 The acoustic environments are simulated using a hybrid geometric acoustic model
 combining a low-order ($N_{\mathrm{ISM}} = 3$) image source method for deterministic early reflections with diffuse ray tracing and air absorption
 provided by the Pyroomacoustics library~\cite{scheibler2018pyroomacoustics} to generate \glspl{RIR}, using exact Sabine wall absorption coefficients.
-Shoebox rooms are generated with lengths and widths ranging from \SI{4.0}{\meter} to \SI{8.0}{\meter}
+Shoebox rooms are generated with lengths and widths ranging from \SI{4.0}{\meter} to \SI{10.0}{\meter}
 and heights between \SI{2.5}{\meter} and \SI{4.0}{\meter}.
-The reverberation time ($RT_{60}$) is uniformly sampled between \SI{0.2}{\second} and \SI{0.8}{\second}.
+The reverberation time ($RT_{60}$) is uniformly sampled between \SI{0.2}{\second} and \SI{0.9}{\second}.
 To simulate realistic ambient background noise, diffuse noise is generated using the
 ANF-Generator~\cite{habets_ANFgenerator_2021}\footnote{Code: \url{https://github.com/audiolabs/anf-generator}}
 by spatializing $M$ mutually independent white-noise realizations whose \gls{STFT} magnitudes are modulated by a single-channel noise excerpt from the DEMAND database~\cite{thiemann2013demand}, preserving the authentic time-varying spectral envelope while preventing periodic inter-channel correlation artifacts.
@@ -1078,39 +1079,40 @@ The acoustic scenarios are constructed using clean speech from all available spe
 in the LibriSpeech corpus~\cite{panayotov2015librispeech} within each split:
 Specifically, all $921$ speakers from \texttt{train-clean-360} for training,
 all $40$ speakers from \texttt{dev-clean} for validation, and all $40$ speakers from \texttt{test-clean} for testing, concatenating each speaker's chronologically ordered chapters into a continuous stream sliced from a uniform random starting offset (with a \SI{10}{\milli\second} half-Hann wrap-around crossfade when needed).
-Each synthetic dataset comprises $2400$ training scenarios (\SI{80}{\hour}), $300$ validation scenarios (\SI{10}{\hour}), and $300$ testing scenarios (\SI{10}{\hour}), each with a duration of \SI{120.0}{\second} matching the unique recording duration of the \gls{AMI} partitions and featuring up to $4$ conversational partners.
+Each synthetic dataset comprises $8400$ training scenarios (\SI{140}{\hour}, matching the \SI{135.4}{\hour} augmented training epoch of \gls{AMI}), $600$ validation scenarios (\SI{10}{\hour}), and $600$ testing scenarios (\SI{10}{\hour}), each with a duration of \SI{60.0}{\second} and featuring up to $4$ conversational partners.
 The speakers randomly start and stop talking, creating highly overlapping speech.
-A scenario typically begins with a short period containing only background noise,
-lasting between \SI{1.0}{\second} and \SI{5.0}{\second}, before the speakers begin their conversation.
+A scenario begins with a short period containing only background noise,
+lasting between \SI{0.5}{\second} and \SI{3.0}{\second}, before the speakers begin their conversation.
 The onset and offset of speech for each conversational partner occur at random intervals,
 with the duration between any two consecutive conversational events uniformly sampled
-between \SI{1.0}{\second} and \SI{10.0}{\second}. This dynamic
+between \SI{0.05}{\second} and \SI{10.0}{\second}. This dynamic
 continuously alters the number of concurrently active speakers throughout the scenario.
+In three-dimensional room placement, each horizontal planar microphone array is positioned randomly with a minimum wall clearance of \SI{0.5}{\meter} and an array height uniformly sampled between \SI{0.70}{\meter} and \SI{2.20}{\meter} (spanning tabletop to ceiling placements), while speaker heights are uniformly sampled between \SI{1.10}{\meter} and \SI{1.80}{\meter} (spanning seated to standing speakers).
 For these synthetic datasets, the speakers maintain a minimum distance of \SI{0.5}{\meter}
-from each other and the microphone array, and are separated by a minimum direction
-of arrival of \SI{30}{\degree} relative to the center of the array.
+from each other, the room walls, and every individual microphone, and are separated by a minimum azimuth
+direction of arrival of \SI{15}{\degree} relative to the center of the microphone array.
 
 To investigate generalization capabilities across different microphone array configurations,
 the three synthetic dataset configurations detailed in \Cref{tab:datasets_overview} are constructed:
 Circ8 features an $8$-channel uniform circular microphone array with a fixed radius of \SI{10}{\centi\meter} (\SI{20}{\centi\meter} diameter);
-Rand8 features $8$ microphones uniformly distributed within a \SI{20}{\centi\meter} $\times$ \SI{20}{\centi\meter} planar square area subject to a \SI{2}{\centi\meter} minimum inter-microphone distance;
-and Rand3-8 dynamically subsamples $M \in \{3, \ldots, 8\}$ microphones from the Rand8 acoustic scenarios with uniform probability $1/6$ per microphone count, drawing an $M$-microphone subset uniformly at random per chunk during training and deterministically once per recording during validation and testing while preserving ascending microphone index order.
+Rand10 features $10$ microphones uniformly distributed within a \SI{20}{\centi\meter} $\times$ \SI{20}{\centi\meter} planar square area subject to a \SI{2}{\centi\meter} minimum inter-microphone distance;
+and Rand2-10 dynamically subsamples $M \in \{2, \ldots, 10\}$ microphones from the Rand10 acoustic scenarios with uniform probability $1/9$ per microphone count, drawing an $M$-microphone subset uniformly at random per chunk during training and deterministically via stratified quota allocation once per recording during validation and testing (guaranteeing balanced scenario quantities across all microphone counts within at most $\pm 1$ scenario) while preserving ascending microphone index order.
 
 \subsection{BRUDEX}
 
 The \gls{BRUDEX} database~\cite{fejgin2023brudex} contains \glspl{RIR} and multi-channel noise recordings
 captured in various reverberant environments using a dummy head (and external microphones, which are not used in this study).
-The dummy head is equipped with binaural \gls{BTE} hearing aids,
-featuring a front and rear microphone on each ear (\SI{15}{\milli\meter} front-to-rear spacing),
-as well as left and right in-ear microphones positioned within the ear canals (\SI{14.3}{\centi\meter} KEMAR inter-aural bitragion breadth), yielding $6$ head-mounted microphones in total.
+The dummy head (G.R.A.S.\ KEMAR 45 BM) is equipped with binaural \gls{BTE} hearing aids,
+featuring a front and rear microphone on each ear (\SI{15.2}{\milli\meter} horizontal front-to-rear spacing with a \SI{4.7}{\milli\meter} vertical step along the curved shell, yielding \SI{15.9}{\milli\meter} three-dimensional spacing at \SI{25.0}{\milli\meter} and \SI{20.3}{\milli\meter} above the inter-aural axis and \SI{16.0}{\centi\meter} inter-aural \gls{BTE} breadth),
+as well as left and right in-ear microphones positioned within the ear canals (\SI{14.3}{\centi\meter} KEMAR inter-aural bitragion breadth on the horizontal reference plane), yielding $6$ head-mounted microphones in total.
 
-Similar to the synthetic datasets, the dynamic acoustic scenarios comprise $2400$ training, $300$ validation, and $300$ testing scenes generated
+Similar to the synthetic datasets, the dynamic acoustic scenarios comprise $8400$ training, $600$ validation, and $600$ testing scenes generated
 using clean speech from the LibriSpeech corpus~\cite{panayotov2015librispeech},
 utilizing the exact same stochastic conversational dynamic
-to simulate up to $4$ concurrently active speakers over a duration of \SI{120.0}{\second}.
-Analogously to Rand8 and Rand3-8, two \gls{BRUDEX} dataset configurations are defined in \Cref{tab:datasets_overview}:
+to simulate up to $4$ concurrently active speakers over a duration of \SI{60.0}{\second}.
+Analogously to Rand10 and Rand2-10, two \gls{BRUDEX} dataset configurations are defined in \Cref{tab:datasets_overview}:
 \acrshort{BRUDEX}6 utilizes all $M = 6$ dummy-head microphones simultaneously, ensuring consistent head-shadowed \gls{SNR} and \gls{SIR} calibration across both ears;
-and \acrshort{BRUDEX}2-6 dynamically subsamples $M \in \{2, \ldots, 6\}$ microphones from the \acrshort{BRUDEX}6 scenarios with uniform probability $1/5$ per microphone count, drawing an $M$-microphone subset uniformly at random per chunk during training and deterministically once per recording during validation and testing while preserving ascending microphone index order.
+and \acrshort{BRUDEX}2-6 dynamically subsamples $M \in \{2, \ldots, 6\}$ microphones from the \acrshort{BRUDEX}6 scenarios with uniform probability $1/5$ per microphone count, drawing an $M$-microphone subset uniformly at random per chunk during training and deterministically via joint stratified quota allocation across reverberation conditions and microphone counts once per recording during validation and testing (guaranteeing equal scenario counts within at most $\pm 1$ scenario both marginally and within every reverberation condition) while preserving ascending microphone index order.
 This subsampling exposes variable-$M$ systems to varying microphone counts and diverse symmetric and asymmetric binaural microphone configurations across distinct spatial coordinates.
 
 For the spatial distribution of active speakers across the $12$ measured \gls{DOA} azimuths of \gls{BRUDEX}, training and validation share the $8$ overlapping directions \SI{-150}{\degree}, \SI{-120}{\degree}, \SI{-90}{\degree}, \SI{-30}{\degree}, \SI{60}{\degree}, \SI{90}{\degree}, \SI{150}{\degree}, and \SI{180}{\degree} to provide sufficient spatial \gls{RIR} diversity during optimization, whereas the testing set is evaluated strictly on the $4$ completely unseen directions \SI{0}{\degree}, \SI{30}{\degree}, \SI{-60}{\degree}, and \SI{120}{\degree}.
@@ -1118,13 +1120,13 @@ Furthermore, speech utterances (LibriSpeech \texttt{train-clean-360}, \texttt{de
 The training set is corrupted by babble and white noise,
 the validation set by babble noise,
 and the testing set by cafeteria noise.
-Across all scenarios, the \gls{SNR} ranges continuously between \SI{5.0}{\decibel} and \SI{20.0}{\decibel},
-and the relative speaker powers are distributed within an interval of \SI{-5.0}{\decibel} to \SI{5.0}{\decibel}.
-The acoustic environments are rendered across the \textit{low}, \textit{medium}, and \textit{high} reverberation conditions
+Across all synthetic and \gls{BRUDEX} scenarios, the \gls{SNR} ranges continuously between \SI{5.0}{\decibel} and \SI{25.0}{\decibel},
+and the relative speaker powers are drawn from a zero-mean Gaussian distribution ($\sigma = \SI{4.0}{\decibel}$), zero-centered across the speakers in each scenario and clamped to $[-10.0, 10.0]\,\si{\decibel}$ in direct alignment with the multi-speaker augmentation regime of~\cite{cornell2022overlapped}.
+The acoustic environments are stratified equally (within at most $\pm 1$ scenario per split) across the \textit{low}, \textit{medium}, and \textit{high} reverberation conditions
 (median reverberation times $RT_{60}\approx \SI{310}{\milli\s}$, $\SI{510}{\milli\s}$, and $\SI{1300}{\milli\s}$) provided by the \gls{BRUDEX} database, with the $\SI{19.99}{\second}$ noise recordings extended via $\SI{0.50}{\second}$ equal-power crossfade looping from a random offset (after trimming the initial $\SI{100}{\milli\second}$ playback ramp).
 
 The ground truth speech activity in both simulated and \gls{BRUDEX} datasets is defined purely based on acoustic power, derived by applying
-an energy threshold of \SI{-30}{\decibel} (normalized by the 99.9th active-speech percentile after \SI{80}{\hertz} high-pass filtering) to the full-timeline anechoic clean speech signal, bridging intra-turn and adjacent silences shorter than \SI{1.0}{\second} on the clean timeline, and shifting the resulting activity mask forward by the mean direct-path propagation delay across microphones while preserving full reverberation decay tails in the microphone mixture.
+an energy threshold of \SI{-30}{\decibel} (normalized by the 99.9th active-speech percentile after \SI{80}{\hertz} high-pass filtering) to the full-timeline anechoic clean speech signal, bridging intra-turn and adjacent silences shorter than \SI{0.25}{\second} on the clean timeline, and shifting the resulting activity mask forward by the mean direct-path propagation delay across microphones while preserving full reverberation decay tails in the microphone mixture.
 
 % \subsection{CHiME-6}
 
@@ -1138,8 +1140,8 @@ The Edinburgh room features two $8$-channel uniform circular arrays with a radiu
 The Idiap room contains one $8$-channel uniform circular array on the table (Array $1$, $r = \SI{10}{\centi\meter}$)
 and one $4$-channel uniform circular array mounted on the ceiling (Array $2$, $r = \SI{10}{\centi\meter}$).
 Finally, the TNO room is equipped with an $8$-channel uniform circular array on the table (Array $1$, $r = \SI{10}{\centi\meter}$)
-and a $10$-channel uniform linear array (Array $2$, $\SI{10}{\centi\meter}$ nominal inter-microphone spacing); in training session \texttt{TS3009d}, channel $9$ of Array $2$ (\texttt{TS3009d.Array2-09.wav}) is an empty zero-sample file in the official corpus release and is omitted, yielding a $9$-channel array for that session.
-Two array selection regimes are supported on \gls{AMI}: (i) a homogeneous $8$-channel circular subset comprising Array $1$ across all three rooms and Edinburgh Array $2$ (excluding Idiap $4$-channel Array $2$ and TNO linear Array $2$) for fixed-width $M=8$ baseline architectures, and (ii) the complete heterogeneous corpus spanning $M \in \{4, 8, 9, 10\}$ circular and linear arrays for variable-$M$ evaluation.
+and a $10$-channel uniform linear array (Array $2$, $\SI{90}{\centi\meter}$ nominal aperture with $\SI{10}{\centi\meter}$ inter-microphone spacing); in training session \texttt{TS3009d}, channel $9$ of Array $2$ (\texttt{TS3009d.Array2-09.wav}) is an empty zero-sample file in the official corpus release and is omitted, yielding a $9$-channel array for that session.
+Two array selection configurations are defined in \Cref{tab:datasets_overview} on \gls{AMI}: (i) \acrshort{AMI}8 (\texttt{only\_8ch\_circular=True}), the homogeneous $8$-channel circular subset comprising Array $1$ across all three rooms and Edinburgh Array $2$ (excluding Idiap $4$-channel ceiling Array $2$ and TNO linear Array $2$), yielding $198$ training, $22$ validation, and $24$ testing microphone array recordings across the $134$ training, $18$ validation, and $16$ testing meetings for fixed-width $M = 8$ architectures and matched-geometry evaluation; and (ii) \acrshort{AMI} (\texttt{only\_8ch\_circular=False}), the complete heterogeneous corpus spanning $M \in \{4, 8, 9, 10\}$ circular and linear microphone arrays across $268$ training, $36$ validation, and $32$ testing microphone array recordings over the identical meeting splits (sharing the same unique session durations of $\SI{79.65}{\hour}$, $\SI{9.67}{\hour}$, and $\SI{9.06}{\hour}$) for variable-$M$ and cross-geometry evaluation.
 
 The data preparation adapts the protocol of Cornell et al.~\cite{cornell2022overlapped}.
 Whereas Cornell et al.~\cite{cornell2022overlapped} trained on Kaldi \texttt{tri3} forced-alignment labels derived from close-talk headset microphones and tested against manual annotations, we derive ground-truth \gls{SAD} labels across all splits directly from the official segment-level manual annotations (\texttt{segments.xml} in \texttt{ami\_public\_manual\_1.6.2}, matching the speaker-count class distribution of~\cite{cornell2022overlapped}), mapped causally to \gls{STFT} frames as described in~\Cref{sec:problem_formulation}.
@@ -1191,7 +1193,7 @@ The architectural dimension comprises three coupled sub-dimensions that exhibit 
 
 \subsection{Dim.~3: Training Dataset and Fixed Constants}
 \label{sec:dim_training_constants}
-The training dataset (Circ8, Rand8, Rand3-8, \acrshort{BRUDEX}6, \acrshort{BRUDEX}2-6, or \gls{AMI}) determines the geometric diversity, microphone-count variability, and acoustic domain exposed during optimization, and is intentionally decoupled from the held-out testing corpora. To isolate the impact of the four active dimensions above, the remaining system-level parameters are standardized across the core investigation: the causality regime is explicitly controlled via $\texttt{causal} \in \{\texttt{False}, \texttt{True}\}$ (comparing Cornell's non-causal baseline with $T_{\mathrm{sub}} = 10$, linear upsampling~\Cref{eq:linear_upsampling}, and \SI{50}{\percent}-overlap sliding-window logit averaging against the strictly frame-causal configuration of~\Cref{eq:strict_causality_definition} with causal zero-order hold upsampling~\Cref{eq:causal_upsampling} and causal burn-in chunking), predictions are always restored to the native \gls{STFT} frame resolution $T$, and all models are optimized using standard frame-wise cross-entropy loss (while alternative ordinal or temporally smoothed loss formulations are deferred to a separate study).
+The training dataset (Circ8, Rand10, Rand2-10, \acrshort{BRUDEX}6, \acrshort{BRUDEX}2-6, \acrshort{AMI}8, or \acrshort{AMI}) determines the geometric diversity, microphone-count variability, and acoustic domain exposed during optimization, and is intentionally decoupled from the held-out testing corpora. To isolate the impact of the four active dimensions above, the remaining system-level parameters are standardized across the core investigation: the causality regime is explicitly controlled via $\texttt{causal} \in \{\texttt{False}, \texttt{True}\}$ (comparing Cornell's non-causal baseline with $T_{\mathrm{sub}} = 10$, linear upsampling~\Cref{eq:linear_upsampling}, and \SI{50}{\percent}-overlap sliding-window logit averaging against the strictly frame-causal configuration of~\Cref{eq:strict_causality_definition} with causal zero-order hold upsampling~\Cref{eq:causal_upsampling} and causal burn-in chunking), predictions are always restored to the native \gls{STFT} frame resolution $T$, and all models are optimized using standard frame-wise cross-entropy loss (while alternative ordinal or temporally smoothed loss formulations are deferred to a separate study).
 
 \begin{table*}[t]
   \centering
@@ -1220,7 +1222,7 @@ The training dataset (Circ8, Rand8, Rand3-8, \acrshort{BRUDEX}6, \acrshort{BRUDE
     Early concatenation; late \acrshort{FiLM} conditioning; inter-channel \acrshort{TAC} or attention conditioning. \\
     \midrule
     \textbf{Dim.~3} & Training dataset &
-    Synthetic (Circ8, Rand8, Rand3-8); measured \glspl{RIR} (\acrshort{BRUDEX}6, \acrshort{BRUDEX}2-6); real meetings (\acrshort{AMI}). \\
+    Synthetic (Circ8, Rand10, Rand2-10); measured \glspl{RIR} (\acrshort{BRUDEX}6, \acrshort{BRUDEX}2-6); real meetings (\acrshort{AMI}8, \acrshort{AMI}). \\
     \midrule
     \textbf{Fixed} & Causality \& output rate &
     Configurable via $\texttt{causal} \in \{\texttt{False}, \texttt{True}\}$: non-causal baseline ($\pm T_{\mathrm{c}}$ cat-pool, unmasked \acrshort{MHA}, linear upsampling, \SI{50}{\percent}-overlap logit averaging) vs.\ strictly \acrshort{STFT} frame-causal ($\tau \le t$, masked \acrshort{MHA}, zero-order-hold upsampling, causal burn-in chunking); output restored to native \acrshort{STFT} resolution $T$ ($T_{\mathrm{sub}} \in \{1, 10\}$). \\
@@ -1228,7 +1230,7 @@ The training dataset (Circ8, Rand8, Rand3-8, \acrshort{BRUDEX}6, \acrshort{BRUDE
     Frame-wise categorical cross-entropy loss (ordinal and smoothed variants deferred). \\
     \midrule
     \textbf{Eval.} & Testing datasets (external) &
-    In-domain matched, unseen geometry, unseen $M$, and synthetic-to-real transfer across Circ8, Rand8, Rand3-8, \acrshort{BRUDEX}6, \acrshort{BRUDEX}2-6, and \acrshort{AMI} (not a system-defining dimension). \\
+    In-domain matched, unseen geometry, unseen $M$, and synthetic-to-real transfer across Circ8, Rand10, Rand2-10, \acrshort{BRUDEX}6, \acrshort{BRUDEX}2-6, \acrshort{AMI}8, and \acrshort{AMI} (not a system-defining dimension). \\
     \bottomrule
   \end{tabular*}
 \end{table*}
@@ -1277,7 +1279,7 @@ All neural models are trained by minimizing frame-wise categorical cross-entropy
 \subsection{Cornell et al.\ Non-Causal Baselines}
 \label{sec:results_cornell_noncausal}
 
-As an initial reference benchmark prior to strict causal adaptation (\Cref{sec:strictly_causal_adaptation}), five non-causal ($\texttt{causal} = \texttt{False}$) Transformer configurations adapted from Cornell et al.~\cite{cornell2022overlapped} were trained and evaluated on the homogeneous $8$-channel circular subset (\texttt{only\_8ch\_circular=True}) of the real-world \gls{AMI} corpus (\Cref{sec:datasets}):
+As an initial reference benchmark prior to strict causal adaptation (\Cref{sec:strictly_causal_adaptation}), five non-causal ($\texttt{causal} = \texttt{False}$) Transformer configurations adapted from Cornell et al.~\cite{cornell2022overlapped} were trained and evaluated on \acrshort{AMI}8 (\texttt{only\_8ch\_circular=True}, \Cref{sec:datasets}):
 \begin{enumerate}
   \item \textbf{Single-Channel Spectral Reference (\texttt{LogMel}):} Single-stream Transformer (\Cref{sec:causal_transformer_base}) operating solely on single-channel Log-Mel energies $\mathbf{Z}_{\mathrm{mel}}^{(\mathrm{ref})}$ ($D_{\mathrm{spec}} = 80$, $\texttt{log\_offset} = 10^{-6}$, full bandwidth up to $f_s / 2 = \SI{8}{\kilo\hertz}$). During training, one microphone channel is sampled uniformly per chunk; validation selects one fixed-seed microphone per array recording ($22$ trials); and testing evaluates all $8$ microphones exhaustively ($24 \times 8 = 192$ trials, totaling $39{,}749{,}920$ evaluation frames).
   \item \textbf{Early Fusion with Antipodal or Full Pair Sets (\texttt{Early}, $\mathcal{P}_{\max}(4)$ and $\mathcal{P}_{\mathrm{all}}$):} Dual-stream fusion Transformer (\Cref{sec:early_fusion}, $\texttt{fusion\_mode=early}$) combining reference-channel $\mathbf{Z}_{\mathrm{mel}}^{(\mathrm{ref})}$ ($m_{\mathrm{ref}} = 1$, $D_{\mathrm{spec}} = 80$) with flattened $\mathbf{Z}_{\mathrm{CSIPD}}$ ($2F = 398$) over two pair-selection regimes (\Cref{sec:feat_csipd}): Cornell's $4$ antipodal diameter pairs $\mathcal{P}_{\max}(4)$ ($P = 4$, $D_{\mathrm{spat}} = 1{,}592$, $D_{\mathrm{cat,spat}} = 23{,}880$) and all unique microphone pairs $\mathcal{P}_{\mathrm{all}}$ ($P = 28$, $D_{\mathrm{spat}} = 11{,}144$, $D_{\mathrm{cat,spat}} = 167{,}160$). Separate \gls{LN} stems normalize both context streams before input concatenation.

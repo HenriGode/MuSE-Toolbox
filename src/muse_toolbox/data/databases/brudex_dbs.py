@@ -53,25 +53,44 @@ MICROPHONE_CHANNEL_MAPPING = {
 def _build_brudex_channel_coords_m() -> np.ndarray:
     """Builds canonical 3D coordinates ``(3, 42)`` for all BRUDEX channels in meters.
 
-    Coordinates are centered at the KEMAR 45 BM dummy head (facing ``+y`` in the
-    xy-plane, ``z = 0``), using 143 mm bitragion breadth for in-ear microphones
-    (``H5``, ``H6``), 15 mm front-to-rear BTE spacing (``H1``–``H4``), and the
-    0.95 m 6x6 external microphone grid (``E1``–``E36``) relative to KEMAR at
-    ``(2.90, 3.50)`` m.
+    Coordinate frame origin ``(0, 0, 0)`` is placed at the center of the G.R.A.S.
+    KEMAR 45 BM inter-aural axis (midpoint between left and right ear-canal entrances,
+    at lab height ``~1.50 m``), with ``+x`` right, ``+y`` front (``0 deg`` DOA), and
+    ``+z`` upward:
+
+    - **In-ear microphones (``H5``, ``H6`` / channels 4, 5):** ``x = +-71.5 mm``
+      (``143 mm`` ANSI S3.36 / IEC 60318-7 KEMAR bitragion breadth), ``y = 0.0 mm``,
+      ``z = 0.0 mm``.
+    - **Behind-the-ear microphones (``H1``–``H4`` / channels 0–3):** Mounted on the
+      Oldenburg BTE hearing-aid shells resting over the KEMAR anthropometric pinnae
+      at lateral breadth ``x = +-80.0 mm`` (``160 mm`` inter-BTE breadth). Acoustic
+      direct-path TOA analysis on BRUDEX ``0 deg`` / ``180 deg`` RIRs confirms that
+      the front BTE ports (``H1``, ``H3``) align horizontally with the ear-canal
+      entrance (``y = 0.0 mm``), while the rear BTE ports (``H2``, ``H4``) sit
+      ``15.2 mm`` posterior (``y = -15.2 mm``, matching BRUDEX README ``~15 mm`` and
+      Oldenburg BTE shell span ``7.6 + 7.6 = 15.2 mm``, Kayser et al. 2009 / Denk
+      et al. 2018). Vertically, the front BTE ports sit at the top of the KEMAR
+      pinna arch (``z = +25.0 mm``) and the rear BTE ports sit ``4.7 mm`` lower along
+      the curved BTE housing (``z = +20.3 mm``, Kayser et al. 2009: ``2.1 + 2.6 mm``),
+      giving a 3D Euclidean front-to-rear spacing of ``15.9 mm`` and ipsilateral
+      BTE-to-IE distances of ``26.4 mm`` (front) and ``26.7 mm`` (rear).
+    - **External microphones (``E1``–``E36`` / channels 6–41):** Uniform ``6 x 6``
+      grid with ``0.95 m`` spacing at height ``z = 0.0 m`` (``~1.50 m`` from floor)
+      relative to KEMAR at ``(2.90, 3.50) m`` in the ``6 x 7 m`` laboratory.
 
     Returns:
         np.ndarray: Coordinate array of shape ``(3, 42)`` (``np.float32``).
     """
     coords = np.zeros((3, 42), dtype=np.float32)
-    # 0-3: BTE front left, BTE rear left, BTE front right, BTE rear right
-    coords[:, 0] = [-0.0800, 0.0075, 0.0]
-    coords[:, 1] = [-0.0800, -0.0075, 0.0]
-    coords[:, 2] = [0.0800, 0.0075, 0.0]
-    coords[:, 3] = [0.0800, -0.0075, 0.0]
-    # 4-5: In-ear left, In-ear right (143 mm KEMAR 45 BM bitragion breadth)
-    coords[:, 4] = [-0.0715, 0.0000, 0.0]
-    coords[:, 5] = [0.0715, 0.0000, 0.0]
-    # 6-41: External microphones E1..E36 (6x6 grid with 0.95 m spacing)
+    # 0-3: H1 BTE front left, H2 BTE rear left, H3 BTE front right, H4 BTE rear right
+    coords[:, 0] = [-0.0800, 0.0000, 0.0250]
+    coords[:, 1] = [-0.0800, -0.0152, 0.0203]
+    coords[:, 2] = [0.0800, 0.0000, 0.0250]
+    coords[:, 3] = [0.0800, -0.0152, 0.0203]
+    # 4-5: H5 in-ear left, H6 in-ear right (143 mm KEMAR 45 BM bitragion breadth)
+    coords[:, 4] = [-0.0715, 0.0000, 0.0000]
+    coords[:, 5] = [0.0715, 0.0000, 0.0000]
+    # 6-41: External microphones E1..E36 (6x6 grid with 0.95 m spacing, z = 0.0 m)
     for e_idx in range(36):
         row = e_idx // 6
         col = e_idx % 6

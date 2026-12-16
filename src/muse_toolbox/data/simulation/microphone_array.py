@@ -1,3 +1,4 @@
+import logging
 from muse_toolbox.utils import sample_parameter
 import random
 import numpy as np
@@ -6,6 +7,8 @@ from pathlib import Path
 import warnings
 from shapely.geometry import Point
 import trimesh
+
+log = logging.getLogger(__name__)
 
 
 class MicrophoneArray:
@@ -38,17 +41,19 @@ class MicrophoneArray:
             max_distance: The maximum distance between any two mics in the array.
             min_distance: The minimum required distance between any two mics.
         """
-        self.num_mics = sample_parameter(num_mics)
+        self.num_mics = int(sample_parameter(num_mics))
         self.geometry = geometry
         self.distribution = distribution
         # Handle 'radius' for double_tetraeder or custom configs
         self.radius = None
         if "radius" in kwargs:
-            self.radius = sample_parameter(kwargs["radius"])
-        self.max_distance = (
-            max_distance if max_distance is not None else self._infer_max_distance()
+            self.radius = float(sample_parameter(kwargs["radius"]))
+        self.max_distance = float(
+            sample_parameter(max_distance)
+            if max_distance is not None
+            else self._infer_max_distance()
         )
-        self.min_distance = min_distance
+        self.min_distance = float(sample_parameter(min_distance))
 
         # Determine if the geometry is fundamentally 2D or 3D
         self._2d_geometries = ["line", "circle", "disk", "square_area"]
@@ -444,8 +449,8 @@ class MicrophoneArray:
         """
         Generates quasi-regularly spaced points within a 3D sphere using a 3D Fibonacci lattice.
         """
-        print(
-            "WARNING: This approximate method for regular distribution in a sphere volume has still a major error."
+        log.warning(
+            "This approximate method for regular distribution in a sphere volume has a known approximation error."
         )
         if self.num_mics == 0:
             return np.zeros((3, 0))
@@ -724,17 +729,13 @@ class MicrophoneArray:
                 if np.all(
                     (self.max_distance >= distances) & (distances >= self.min_distance)
                 ):
-                    print(
+                    log.debug(
                         f"Placed mic #{i+1} at {candidate.flatten()} after {attempt+1} attempts."
                     )
                     locations.append(candidate.flatten())
                     break  # Valid point found
             else:
-                # raise RuntimeError(
-                #     f"Failed to place microphone #{i+1} after {max_attempts_per_mic} "
-                #     f"attempts. The min_distance={self.min_distance} might be too large."
-                # )
-                print(
+                log.warning(
                     f"Failed to place microphone #{i+1} after {max_attempts_per_mic} "
                     f"attempts. The min_distance={self.min_distance} might be too large."
                 )
@@ -810,17 +811,13 @@ class MicrophoneArray:
                 if np.all(
                     (self.max_distance >= distances) & (distances >= self.min_distance)
                 ):
-                    print(
+                    log.debug(
                         f"Placed mic #{i+1} at {candidate.flatten()} after {attempt+1} attempts."
                     )
                     locations.append(candidate.flatten())
                     break  # Valid point found
             else:
-                # raise RuntimeError(
-                #     f"Failed to place microphone #{i+1} after {max_attempts_per_mic} "
-                #     f"attempts. The constraints might be too tight."
-                # )
-                print(
+                log.warning(
                     f"Failed to place microphone #{i+1} after {max_attempts_per_mic} "
                     f"attempts. The constraints might be too tight."
                 )
@@ -879,12 +876,7 @@ class MicrophoneArray:
 
             # --- 2. Check if a valid placement is possible ---
             if valid_area.is_empty:
-                # raise RuntimeError(
-                #     f"Failed to place microphone #{i+1}: No valid placement area exists. "
-                #     f"The constraints (min_dist={self.min_distance}, max_dist={self.max_distance}) "
-                #     f"are likely too tight for {self.num_mics} microphones."
-                # )
-                print(
+                log.warning(
                     f"Failed to place microphone #{i+1}: No valid placement area exists. "
                     f"The constraints (min_dist={self.min_distance}, max_dist={self.max_distance}) "
                     f"are likely too tight for {self.num_mics} microphones."
@@ -899,17 +891,12 @@ class MicrophoneArray:
                     np.random.uniform(min_x, max_x), np.random.uniform(min_y, max_y)
                 )
                 if valid_area.contains(candidate):
-                    print(f"Placed mic #{i+1} at {candidate} after {j+1} attempts.")
+                    log.debug(f"Placed mic #{i+1} at {candidate} after {j+1} attempts.")
                     new_mic_point = candidate
                     break
 
             if new_mic_point is None:
-                # raise RuntimeError(
-                #     f"Failed to sample a point for microphone #{i+1} after "
-                #     f"{max_sampling_attempts} attempts. The valid area might be "
-                #     f"too small or fragmented."
-                # )
-                print(
+                log.warning(
                     f"Failed to sample a point for microphone #{i+1} after "
                     f"{max_sampling_attempts} attempts. The valid area might be "
                     f"too small or fragmented."
@@ -976,12 +963,7 @@ class MicrophoneArray:
 
             # --- 2. Check if a valid placement is possible ---
             if valid_volume.is_empty:
-                # raise RuntimeError(
-                #     f"Failed to place microphone #{i+1}: No valid placement volume exists. "
-                #     f"The constraints (min_dist={self.min_distance}, max_dist={self.max_distance}) "
-                #     f"are likely too tight for {self.num_mics} microphones."
-                # )
-                print(
+                log.warning(
                     f"Failed to place microphone #{i+1}: No valid placement volume exists. "
                     f"The constraints (min_dist={self.min_distance}, max_dist={self.max_distance}) "
                     f"are likely too tight for {self.num_mics} microphones."
@@ -994,17 +976,12 @@ class MicrophoneArray:
             for j in range(max_sampling_attempts):
                 candidate = np.random.uniform(low=min_b, high=max_b)
                 if valid_volume.contains([candidate]):
-                    print(f"Placed mic #{i+1} at {candidate} after {j+1} attempts.")
+                    log.debug(f"Placed mic #{i+1} at {candidate} after {j+1} attempts.")
                     new_mic_point = candidate
                     break
 
             if new_mic_point is None:
-                # raise RuntimeError(
-                #     f"Failed to sample a point for microphone #{i+1} after "
-                #     f"{max_sampling_attempts} attempts. The valid volume might be "
-                #     f"too small or fragmented."
-                # )
-                print(
+                log.warning(
                     f"Failed to sample a point for microphone #{i+1} after "
                     f"{max_sampling_attempts} attempts. The valid volume might be "
                     f"too small or fragmented."
@@ -1095,8 +1072,8 @@ class MicrophoneArray:
 
         # Check num_mics
         if self.num_mics != 8:
-            print(
-                f"Warning: 'double_tetraeder' geometry generates 8 mics, but {self.num_mics} were requested. Using 8."
+            log.warning(
+                f"'double_tetraeder' geometry generates 8 mics, but {self.num_mics} were requested. Using 8."
             )
 
         return locations
@@ -1104,72 +1081,117 @@ class MicrophoneArray:
     def place(
         self,
         room_dims: list[float],
-        min_dist_from_walls: float | None,  # CHANGE: Allow None
+        min_dist_from_walls: float | None,
         plot_filepath: str | Path | None = None,
         restrict_rot_2_xy_plane: bool = False,
         fix_height: float | None = None,
-        fixed_position: list[float] | None = None,  # CHANGE: New argument
-        fixed_rotation: bool = False,  # CHANGE: New argument
+        fixed_position: list[float] | None = None,
+        fixed_rotation: bool = False,
     ) -> np.ndarray:
-        """
-        Places the array in a room with a random center and orientation.
+        """Places the array in a room with a valid center and orientation.
 
-        If the array is 2D and `restrict_rot_2_xy_plane` was set to True, the
-        orientation is restricted to the XY-plane. Otherwise, a full 3D
-        rotation is applied.
-        """
+        Uses the true radial extent ``max_m ||p_m||`` of the local coordinates so
+        microphones never breach room walls regardless of array geometry or rotation,
+        and safely clamps requested wall clearances when a room axis is narrower than
+        ``2 * (min_dist_from_walls + effective_radius)``.
 
-        # 0. Warn if 2D rotation is requested for a 3D geometry and override.
+        Args:
+            room_dims (list[float]): Room dimensions ``[length, width, height]`` in meters.
+            min_dist_from_walls (float | None): Desired wall clearance in meters.
+            plot_filepath (str | Path | None): Optional plot destination path.
+            restrict_rot_2_xy_plane (bool): Restrict rotation around the z-axis only.
+            fix_height (float | None): Optional fixed z-coordinate (or range) in meters.
+            fixed_position (list[float] | None): Optional explicit ``[x, y, z]`` array center.
+            fixed_rotation (bool): If ``True``, skip random rotation.
+
+        Returns:
+            np.ndarray: Global microphone coordinates of shape ``(3, num_mics)``.
+
+        Raises:
+            ValueError: If array extent cannot fit inside ``room_dims`` or resulting
+                microphone positions fall outside ``[0, room_dims]``.
+        """
         if restrict_rot_2_xy_plane and self.dimensionality == 3:
-            warnings.warn(
-                f"Restricted rotation to 2D for a 3D geometry ('{self.geometry}'). "
-                f"Is this really desired?"
+            log.warning(
+                f"Restricted rotation to 2D for a 3D geometry ('{self.geometry}')."
             )
+
+        room_arr = np.asarray(room_dims, dtype=np.float64)
+        if room_arr.shape != (3,) or np.any(room_arr <= 0.0):
+            raise ValueError(f"room_dims must be 3 positive dimensions, got {room_dims}.")
+
+        effective_radius = (
+            float(np.max(np.linalg.norm(self.local_locations, axis=0)))
+            if self.local_locations.size > 0
+            else 0.0
+        )
 
         # 1. Determine Center
         if fixed_position is not None:
-            center = np.array(fixed_position)
-            # Optional: Check if center is in room
-            if np.any(center < 0) or np.any(center > np.array(room_dims)):
+            center = np.asarray(fixed_position, dtype=np.float64)
+            if center.shape != (3,) or np.any(center < 0.0) or np.any(center > room_arr):
                 raise ValueError(
-                    f"Fixed position {fixed_position} is outside room {room_dims}"
+                    f"Fixed position {fixed_position} is outside room {room_dims}."
                 )
         else:
-            # Random placement logic
             safe_dist_walls = (
-                min_dist_from_walls if min_dist_from_walls is not None else 0.0
+                float(min_dist_from_walls) if min_dist_from_walls is not None else 0.0
             )
-            effective_radius = self.max_distance / 2.0
-            min_dist = safe_dist_walls + effective_radius
+            req_margin = safe_dist_walls + effective_radius
 
-            center_x = random.uniform(min_dist, room_dims[0] - min_dist)
-            center_y = random.uniform(min_dist, room_dims[1] - min_dist)
+            def _sample_axis_coord(room_len: float, axis_name: str) -> float:
+                if room_len <= 2.0 * (effective_radius + 1e-3):
+                    raise ValueError(
+                        f"Room dimension '{axis_name}' ({room_len:.3f} m) is too small "
+                        f"for array radial extent ({effective_radius:.3f} m)."
+                    )
+                if 2.0 * req_margin <= room_len:
+                    return random.uniform(req_margin, room_len - req_margin)
+                log.warning(
+                    f"Requested wall clearance {req_margin:.2f} m exceeds 0.5 * {axis_name} "
+                    f"({0.5 * room_len:.2f} m); placing array at room midpoint "
+                    f"{0.5 * room_len:.2f} m."
+                )
+                return 0.5 * room_len
+
+            center_x = _sample_axis_coord(float(room_arr[0]), "x")
+            center_y = _sample_axis_coord(float(room_arr[1]), "y")
             if fix_height is not None:
-                center_z = fix_height
+                center_z = float(sample_parameter(fix_height))
             else:
-                center_z = random.uniform(min_dist, room_dims[2] - min_dist)
-            center = np.array([center_x, center_y, center_z])
+                center_z = _sample_axis_coord(float(room_arr[2]), "z")
+            center = np.array([center_x, center_y, center_z], dtype=np.float64)
 
-        # 2. Apply a random rotation based on the flag
+        # 2. Apply rotation
         if fixed_rotation:
             rotation_matrix = np.eye(3)
         elif restrict_rot_2_xy_plane:
-            # Apply a 2D rotation around the Z-axis
             angle = np.random.uniform(0, 2 * np.pi)
             cos_a, sin_a = np.cos(angle), np.sin(angle)
             rotation_matrix = np.array(
                 [[cos_a, -sin_a, 0], [sin_a, cos_a, 0], [0, 0, 1]]
             )
         else:
-            # Apply a full random 3D rotation
             from scipy.spatial.transform import Rotation as R
 
-            rotation_matrix = R.random().as_matrix()
+            rotation_matrix = R.random(
+                random_state=int(np.random.randint(0, 2**31 - 1))
+            ).as_matrix()
 
         rotated_locs = rotation_matrix @ self.local_locations
 
-        # 3. Translate to the final center position in the room
+        # 3. Translate to the final center position in the room and verify room bounds
         global_locs = rotated_locs + center[:, np.newaxis]
+        if global_locs.size > 0 and (
+            np.any(global_locs < -1e-6)
+            or np.any(global_locs > room_arr[:, np.newaxis] + 1e-6)
+        ):
+            raise ValueError(
+                f"Placed microphone coordinates exceed room bounds {room_dims}: "
+                f"min={global_locs.min(axis=1).tolist()}, max={global_locs.max(axis=1).tolist()}."
+            )
+        if global_locs.size > 0:
+            global_locs = np.clip(global_locs, 0.0, room_arr[:, np.newaxis])
 
         # 4. Plot the global locations if a filepath is provided
         if plot_filepath:
@@ -1249,7 +1271,7 @@ class MicrophoneArray:
         Path(filepath).parent.mkdir(parents=True, exist_ok=True)
         plt.savefig(filepath)
         plt.close(fig)
-        print(f"Saved local locations plot to: {filepath}")
+        log.info(f"Saved local locations plot to: {filepath}")
 
     @staticmethod
     def plot_global_locations(
@@ -1327,4 +1349,4 @@ class MicrophoneArray:
         Path(filepath).parent.mkdir(parents=True, exist_ok=True)
         plt.savefig(filepath)
         plt.close(fig)
-        print(f"Saved global locations plot to: {filepath}")
+        log.info(f"Saved global locations plot to: {filepath}")

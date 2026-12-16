@@ -7,6 +7,7 @@ from typing import Any, TypedDict, Unpack
 
 from muse_toolbox.data.datamodules.base_datamodule import BaseDataModule
 import numpy as np
+from omegaconf import OmegaConf
 import torch
 from muse_toolbox.data.databases.base_DBs import BaseDB, BaseRIRsDB, BaseNoiseDB, BaseSourceDB
 from muse_toolbox.data.simulation.base_scenario_generator import BaseScenarioGenerator, ScenarioGenerationConfig
@@ -311,7 +312,7 @@ class PraAnfScenarioGeneratorDataset(BaseScenarioGenerator):
         import copy
         mic_array_config = copy.deepcopy(random.choice(self.pra_anf_config.microphone_arrays))
 
-        rotation = mic_array_config.get("rotation", "random")
+        rotation = mic_array_config.pop("rotation", "random")
         restrict_rot_2_xy = mic_array_config.pop("restrict_rot_2_xy_plane", False)
         fix_height = mic_array_config.pop("fix_height", None)
         mic_array = MicrophoneArray(**mic_array_config)
@@ -320,10 +321,17 @@ class PraAnfScenarioGeneratorDataset(BaseScenarioGenerator):
         if self.pra_anf_config.mic_array_position is not None:
             mic_array_position = []
             for dim in self.pra_anf_config.mic_array_position:
-                if isinstance(dim, list) and len(dim) == 2:
-                    mic_array_position.append(sample_parameter((dim[0], dim[1])))
+                if isinstance(dim, Sequence) and not isinstance(dim, (str, bytes)):
+                    if len(dim) == 2:
+                        mic_array_position.append(
+                            float(sample_parameter((float(dim[0]), float(dim[1]))))
+                        )
+                    elif len(dim) == 1:
+                        mic_array_position.append(float(dim[0]))
+                    else:
+                        mic_array_position.append(float(sample_parameter(list(dim))))
                 else:
-                    mic_array_position.append(dim[0])  # Use the fixed value
+                    mic_array_position.append(float(sample_parameter(dim)))
         else:
             mic_array_position = None
 
@@ -341,32 +349,45 @@ class PraAnfScenarioGeneratorDataset(BaseScenarioGenerator):
         # Ensure we don't request more sources than available speakers
         num_sources = min(num_sources, self.num_available_speakers)
 
-        min_dist = self.pra_anf_config.sources_min_distance
-        min_doa_deg = self.pra_anf_config.min_doa_between_sources
+        min_dist = float(self.pra_anf_config.sources_min_distance)
+        min_doa_deg = float(self.pra_anf_config.min_doa_between_sources)
 
         mic_array_center = np.mean(mic_pos, axis=1)
         source_positions = []
-        max_attempts = 100  # Safeguard against infinite loops
+        max_attempts = 500  # Safeguard against infinite loops
+
+        z_margin = min(min_dist, 0.45 * float(room_dims[2]))
+        xy_margin_x = min(min_dist, 0.45 * float(room_dims[0]))
+        xy_margin_y = min(min_dist, 0.45 * float(room_dims[1]))
 
         for _ in range(num_sources):
             for attempt in range(max_attempts):
                 # Sample height: Handle both fixed float or range/list
                 if self.pra_anf_config.fix_source_heights is not None:
-                    z = sample_parameter(self.pra_anf_config.fix_source_heights)
+                    z = float(sample_parameter(self.pra_anf_config.fix_source_heights))
+                    if not (0.0 < z < float(room_dims[2])):
+                        raise ValueError(
+                            f"Fixed source height {z} m is outside room height {room_dims[2]} m."
+                        )
                 else:
-                    z = random.uniform(min_dist, room_dims[2] - min_dist)
+                    z = random.uniform(z_margin, float(room_dims[2]) - z_margin)
 
                 # Sample position
                 pos = np.array(
                     [
-                        random.uniform(min_dist, room_dims[0] - min_dist),
-                        random.uniform(min_dist, room_dims[1] - min_dist),
+                        random.uniform(xy_margin_x, float(room_dims[0]) - xy_margin_x),
+                        random.uniform(xy_margin_y, float(room_dims[1]) - xy_margin_y),
                         z,
                     ]
                 )
 
-                # Check distance to mic array center
+                # Enforce minimum clearance from both array center and every individual microphone
                 if np.linalg.norm(pos - mic_array_center) < min_dist:
+                    continue
+                if (
+                    mic_pos.size > 0
+                    and float(np.min(np.linalg.norm(mic_pos - pos[:, None], axis=0))) < min_dist
+                ):
                     continue
 
                 # Check distance to other sources
@@ -416,13 +437,7 @@ class PraAnfScenarioGeneratorDataset(BaseScenarioGenerator):
 
 
 
-        sirs = sample_parameter(
-            (
-                -self.config.source_power_range / 2,
-                self.config.source_power_range / 2,
-            ),
-            num=num_sources,
-        )
+        sirs = self._sample_source_sirs(num_sources)
 
         noise_file = sample_parameter(
             self.noise_db.noise_source_db.noise_files_per_split[split_name]
@@ -574,7 +589,14 @@ class PraAnfDataModule(BaseDataModule):
         database_root = self.data_dir / "databases"
 
         for db_name, db_config in self.clean_speech_databases_configs.items():
-            db_class_name = db_config.pop("class", None)
+            raw_cfg = (
+                OmegaConf.to_container(db_config, resolve=True)
+                if OmegaConf.is_config(db_config)
+                else dict(db_config)
+            )
+            assert isinstance(raw_cfg, dict)
+            cfg_copy = dict(raw_cfg)
+            db_class_name = cfg_copy.pop("class", None)
             if not db_class_name:
                 raise ValueError(
                     f"Config for speech DB '{db_name}' is missing 'class' key."
@@ -587,7 +609,7 @@ class PraAnfDataModule(BaseDataModule):
                 self.clean_speech_dbs[db_name] = db_class(
                     root_dir=database_root,
                     signal_lengths=np.max(self.generation_config.signal_lengths),
-                    **db_config,
+                    **cfg_copy,
                 )
             else:
                 raise ImportError(
@@ -600,7 +622,14 @@ class PraAnfDataModule(BaseDataModule):
         database_root = self.data_dir / "databases"
 
         for db_name, db_config in self.noise_databases_configs.items():
-            db_class_name = db_config.pop("class", None)
+            raw_cfg = (
+                OmegaConf.to_container(db_config, resolve=True)
+                if OmegaConf.is_config(db_config)
+                else dict(db_config)
+            )
+            assert isinstance(raw_cfg, dict)
+            cfg_copy = dict(raw_cfg)
+            db_class_name = cfg_copy.pop("class", None)
             if not db_class_name:
                 raise ValueError(
                     f"Config for noise DB '{db_name}' is missing 'class' key."
@@ -612,12 +641,12 @@ class PraAnfDataModule(BaseDataModule):
                 log.info(f"Found implementation for noise source database: {db_class_name}")
                 
                 # Add sampling_rate if the class needs it
-                if "sampling_rate" not in db_config:
-                    db_config["sampling_rate"] = self.sampling_frequency
+                if "sampling_rate" not in cfg_copy:
+                    cfg_copy["sampling_rate"] = self.sampling_frequency
 
                 self.noise_source_dbs[db_name] = db_class(
                     root_dir=database_root,
-                    **db_config,
+                    **cfg_copy,
                 )
             else:
                 raise ImportError(

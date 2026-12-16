@@ -7,7 +7,7 @@ Modular [Hydra](https://hydra.cc/) YAML configurations controlling datasets, tra
 - **`default.yaml`**: Root configuration composing defaults and defining output paths (`outputs/${task}/${experiment_name}/...`).
 - **`task/`**: Top-level task presets (`source_counting.yaml`, `rtf_estimation.yaml`).
 - **`transform/`**: Global causal STFT parameters (`default.yaml`: 16 kHz, 25 ms Hann window, 10 ms shift).
-- **`dataset/`**: Shared defaults (`base_dataset.yaml`, `base_simulated_dataset.yaml`, `base_pra_anf.yaml`) and concrete corpora (`ami.yaml`, `brudex.yaml`, `brudex_sub_arrays.yaml`, `brudex_rand_2-6ch.yaml`, `pra_anf_circ_8ch.yaml`, `pra_anf_rand_8ch.yaml`, `pra_anf_rand_3-8ch.yaml`).
+- **`dataset/`**: Shared defaults (`base_dataset.yaml`, `base_simulated_dataset.yaml`, `base_pra_anf.yaml`) and concrete corpora (`ami.yaml`, `ami_8ch.yaml`, `brudex.yaml`, `brudex_sub_arrays.yaml`, `brudex_rand_2-6ch.yaml`, `pra_anf_circ_8ch.yaml`, `pra_anf_rand_10ch.yaml`, `pra_anf_rand_2-10ch.yaml`).
 - **`model/`**:
   - `osc.yaml` / `osc_fusion.yaml`: Online Source Counting (`OSCmodule`) single-stream and dual-stream spectral+spatial fusion configs.
   - `rtf.yaml`: RTF estimation (`RTFmodule`) config.

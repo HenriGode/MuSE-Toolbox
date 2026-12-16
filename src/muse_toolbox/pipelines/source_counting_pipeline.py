@@ -297,6 +297,8 @@ def resolve_test_datamodules(
                 cast(Any, dm).set_single_channel_expansion(
                     bool(single_channel_expansion)
                 )
+            if hasattr(dm, "set_include_sad_tensors"):
+                cast(Any, dm).set_include_sad_tensors(False)
 
         base_label = alias or config_name or ds_id
         label = base_label

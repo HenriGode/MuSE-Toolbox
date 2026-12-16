@@ -4,7 +4,7 @@
 defaults:
   - base_dataset
 
-num_scenarios: [2400, 300, 300] # 80 h train / 10 h val / 10 h test (at 120 s/scenario), matching AMI unique duration
+num_scenarios: [8400, 600, 600] # 140 h train (matching AMI 135.4 h aug. epoch) / 10 h val / 10 h test at 60.0 s/scenario
 clean_speech_databases:
   Librispeech:
     class: LibrispeechDatabase
@@ -13,23 +13,25 @@ clean_speech_databases:
 generation_config:
   _target_: muse_toolbox.data.ScenarioGenerationConfig
   max_sources: 4
-  signal_lengths: 120.0
+  signal_lengths: 60.0
   initial_noise_only_duration:
-    min: 1.0
-    max: 5.0
-  snrs: 
+    min: 0.5
+    max: 3.0
+  snrs:
     min: 5.0
-    max: 20.0
-  source_power_range: 10.0
+    max: 25.0
+  source_power_range: 20.0 # Clamped to [-10.0, +10.0] dB (matching Cornell et al. / AMI augmentation)
+  sir_std: 4.0 # Zero-centered Gaussian N(0, 4^2) dB clamped to [-10.0, +10.0] dB
+  sir_zero_mean: True
   time_between_events:
-    min: 1.0
+    min: 0.05
     max: 10.0
   activations_only: False
   remove_silence: False
   vad_threshold2select_clean_speech: -30
   bridge_clean_speech_gaps: 0.25
   vad_threshold2define_oracle: -30
-  neglect_silence4oracle_sa: 1.0
+  neglect_silence4oracle_sa: 0.25
   fix_seglen: False
   save_signal_components: False # We do not store signals components as we want to save disk space and do not need them for the source counting task
   compute_oracle_rtfs: False # Skip 100s white-noise RTF eigendecomposition for source counting

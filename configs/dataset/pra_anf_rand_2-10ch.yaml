@@ -1,0 +1,19 @@
+# configs/dataset/pra_anf_rand_2-10ch.yaml
+# PRA_ANF Dataset: Random 2D Planar Array (20x20 cm square) dynamically subsampling 2-10 Microphones from Rand10
+
+defaults:
+  - pra_anf_rand_10ch
+
+id: "J3_PRAANF_rand_2-10ch"
+precomputed_id: "J3_PRAANF_rand_10ch"
+
+mic_count_probs:
+  2: 0.1111111111
+  3: 0.1111111111
+  4: 0.1111111111
+  5: 0.1111111111
+  6: 0.1111111111
+  7: 0.1111111111
+  8: 0.1111111111
+  9: 0.1111111111
+  10: 0.1111111111

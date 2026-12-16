@@ -72,9 +72,9 @@ class DemandDatabase(BaseSourceDB):
         log.info("Checking for DEMAND dataset...")
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
-        all_envs_to_download = set(sum(self.split_envs.values(), []))
+        all_envs_to_download = sorted(set(sum(self.split_envs.values(), [])))
 
-        for env in tqdm(list(all_envs_to_download), desc="Processing DEMAND environments"):
+        for env in tqdm(all_envs_to_download, desc="Processing DEMAND environments"):
             sr_dir = self.root_dir / f"Sr{self.download_rate_k}k"
             sr_dir.mkdir(exist_ok=True)
             env_dir = sr_dir / env
@@ -146,11 +146,14 @@ class DemandDatabase(BaseSourceDB):
         log.info("Scanning DEMAND files into splits...")
         for split, envs in self.split_envs.items():
             split_files = []
-            for env in envs:
+            for env in sorted(envs):
                 env_dir = self.root_dir / f"Sr{self.download_rate_k}k" / env
                 if env_dir.exists():
                     split_files.extend(
-                        [f for f in env_dir.rglob("*.wav") if f.is_file()]
+                        sorted(
+                            (f for f in env_dir.rglob("*.wav") if f.is_file()),
+                            key=lambda p: p.as_posix(),
+                        )
                     )
             self.noise_files_per_split[split] = split_files
             log.info(f"Found {len(split_files)} files for split: {split}")

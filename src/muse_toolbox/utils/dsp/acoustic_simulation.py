@@ -50,18 +50,19 @@ def loop_noise_equal_power(
 ) -> torch.Tensor:
     """Extends a finite multi-channel or mono noise tensor via equal-power looping.
 
-    Circularly shifts the input noise by a random or explicit ``start_offset`` and
-    tiles it to ``target_samples`` using cosine/sine equal-power crossfades across
-    every wrap seam so uncorrelated noise frames retain stationary power without
-    periodic envelope dropouts.
+    Constructs a continuous periodic ring by blending the tail and head of ``noise``
+    with cosine/sine equal-power crossfades *before* applying ``start_offset``, so
+    circular offsets and multi-period repetitions remain seamless without interior
+    wrap clicks. When ``src_len >= target_samples`` and a non-wrapping slice fits
+    within ``[0, src_len]``, slices directly without wrapping.
 
     Args:
         noise (torch.Tensor): Noise tensor of shape ``(C, L)`` or ``(L,)``.
         target_samples (int): Desired output length in samples (must be > 0).
         crossfade_samples (int, optional): Crossfade duration in samples across each
             loop boundary (clamped to ``L // 4``). Defaults to ``8000`` (0.5 s at 16 kHz).
-        start_offset (int | None, optional): Circular start offset in ``[0, L - 1]``.
-            If ``None``, drawn uniformly at random. Defaults to ``None``.
+        start_offset (int | None, optional): Starting sample offset. When ``None``,
+            drawn uniformly at random. Defaults to ``None``.
 
     Returns:
         torch.Tensor: Extended noise tensor with trailing dimension ``target_samples``.
@@ -78,19 +79,25 @@ def loop_noise_equal_power(
     if src_len <= 0:
         raise ValueError("Cannot loop an empty noise tensor.")
 
-    offset = (
-        int(start_offset) % src_len
-        if start_offset is not None
-        else (random.randint(0, src_len - 1) if src_len > 1 else 0)
-    )
-    rolled = torch.roll(sig, shifts=-offset, dims=-1) if offset != 0 else sig
-
     if src_len >= target_samples:
-        out = rolled[..., :target_samples].contiguous()
-        return out.squeeze(0) if squeeze_1d else out
+        if start_offset is None:
+            max_start = src_len - target_samples
+            offset = random.randint(0, max_start) if max_start > 0 else 0
+            out = sig[..., offset : offset + target_samples].contiguous()
+            return out.squeeze(0) if squeeze_1d else out
+        raw_off = int(start_offset) % src_len
+        if raw_off + target_samples <= src_len:
+            out = sig[..., raw_off : raw_off + target_samples].contiguous()
+            return out.squeeze(0) if squeeze_1d else out
 
     cf = max(0, min(int(crossfade_samples), src_len // 4))
     if cf <= 1:
+        off = (
+            int(start_offset) % src_len
+            if start_offset is not None
+            else (random.randint(0, src_len - 1) if src_len > 1 else 0)
+        )
+        rolled = torch.roll(sig, shifts=-off, dims=-1) if off != 0 else sig
         repeats = -(-target_samples // src_len)
         out = rolled.repeat(1, repeats)[..., :target_samples].contiguous()
         return out.squeeze(0) if squeeze_1d else out
@@ -99,18 +106,27 @@ def loop_noise_equal_power(
         0.0,
         0.5 * torch.pi,
         cf,
-        device=rolled.device,
-        dtype=rolled.dtype,
+        device=sig.device,
+        dtype=sig.dtype,
     )
     w_out = torch.cos(theta).unsqueeze(0)
     w_in = torch.sin(theta).unsqueeze(0)
+    blended_seam = sig[:, -cf:] * w_out + sig[:, :cf] * w_in
+    ring = torch.cat([sig[:, cf : src_len - cf], blended_seam], dim=-1)
+    period = int(ring.shape[-1])
+    if period <= 0:
+        repeats = -(-target_samples // src_len)
+        out = sig.repeat(1, repeats)[..., :target_samples].contiguous()
+        return out.squeeze(0) if squeeze_1d else out
 
-    out = rolled.clone()
-    while int(out.shape[-1]) < target_samples:
-        blended_seam = out[:, -cf:] * w_out + rolled[:, :cf] * w_in
-        out = torch.cat([out[:, :-cf], blended_seam, rolled[:, cf:]], dim=-1)
-
-    out = out[..., :target_samples].contiguous()
+    off = (
+        int(start_offset) % period
+        if start_offset is not None
+        else (random.randint(0, period - 1) if period > 1 else 0)
+    )
+    rolled_ring = torch.roll(ring, shifts=-off, dims=-1) if off != 0 else ring
+    repeats = -(-target_samples // period)
+    out = rolled_ring.repeat(1, repeats)[..., :target_samples].contiguous()
     return out.squeeze(0) if squeeze_1d else out
 
 

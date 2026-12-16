@@ -315,6 +315,7 @@ class DynamicChunkDataset(Dataset):
         self._grid_array_name_override: list[str | None] = []
         self._grid_rec_id_override: list[str | None] = []
         self._eval_recording_mic_indices: dict[str, list[int]] = {}
+        self._eval_mic_assignments: dict[str, tuple[list[int], str | None]] = {}
 
         self._init_mmaps()
         self.base_train_items_per_epoch = (
@@ -520,6 +521,261 @@ class DynamicChunkDataset(Dataset):
             f"Unsupported type for named_mic_arrays: {type(named_mic_arrays)}"
         )
 
+    def _get_eligible_named_array_candidates(
+        self, key: str, m_avail: int
+    ) -> tuple[list[tuple[str, list[int]]], list[float]]:
+        """Resolves eligible ``named_mic_arrays`` entries and weights for a recording.
+
+        Args:
+            key (str): Recording identifier in ``self.meta_data``.
+            m_avail (int): Number of physical channels present in the stored recording.
+
+        Returns:
+            tuple[list[tuple[str, list[int]]], list[float]]: Candidate
+                ``(array_name, local_channel_indices)`` entries and their normalized weights.
+
+        Raises:
+            ValueError: If ``named_mic_arrays`` is ``None`` or no candidate sub-array fits ``key``.
+        """
+        if self.named_mic_arrays is None:
+            raise ValueError("named_mic_arrays is not configured.")
+
+        base_meta = self.meta_data.get(key, {})
+        base_sp = base_meta.get("scenario_params", {}) if isinstance(base_meta, dict) else {}
+        base_arr = base_sp.get("microphone_array") if isinstance(base_sp, dict) else None
+
+        candidates: list[tuple[str, list[int]]] = []
+        cand_weights: list[float] = []
+        if (
+            isinstance(base_arr, str)
+            and base_arr in MICROPHONE_CHANNEL_MAPPING
+            and len(MICROPHONE_CHANNEL_MAPPING[base_arr]) == m_avail
+        ):
+            phys_to_local = {
+                int(ch): loc
+                for loc, ch in enumerate(MICROPHONE_CHANNEL_MAPPING[base_arr])
+            }
+            for name, phys_idxs, prob in self.named_mic_arrays:
+                if all(int(ch) in phys_to_local for ch in phys_idxs):
+                    local_idxs = [phys_to_local[int(ch)] for ch in phys_idxs]
+                    candidates.append((name, local_idxs))
+                    cand_weights.append(float(prob))
+        else:
+            for name, idxs, prob in self.named_mic_arrays:
+                if all(0 <= int(ch) < m_avail for ch in idxs):
+                    candidates.append((name, [int(ch) for ch in idxs]))
+                    cand_weights.append(float(prob))
+
+        if not candidates:
+            raise ValueError(
+                f"None of configured named_mic_arrays fit recording '{key}' "
+                f"(m_avail={m_avail}, base_array={base_arr})."
+            )
+        return candidates, cand_weights
+
+    @staticmethod
+    def _allocate_deterministic_quotas(
+        n_items: int,
+        weights: Sequence[float],
+        rng: random.Random,
+        cumulative_expected: list[float] | None = None,
+        cumulative_assigned: list[int] | None = None,
+    ) -> list[int]:
+        """Allocates integer category quotas via Hamilton / largest-remainder rounding.
+
+        Within a single call, each category ``i`` receives either ``floor(n_items * p_i)``
+        or ``floor(n_items * p_i) + 1`` items so per-stratum spread is at most ``+-1``
+        under uniform weights. When ``cumulative_expected`` and ``cumulative_assigned``
+        are supplied across multiple strata (such as BRUDEX reverberation conditions),
+        remainders prioritize categories with the largest cumulative deficit
+        ``cumulative_expected[i] - tentative_assigned[i]``, preserving marginal
+        ``+-1`` balance across all strata simultaneously.
+
+        Args:
+            n_items (int): Total items to allocate in this stratum.
+            weights (Sequence[float]): Non-negative category weights (positive sum).
+            rng (random.Random): Isolated PRNG for deterministic tie-breaking.
+            cumulative_expected (list[float] | None): Optional running expected counts
+                updated in place across strata.
+            cumulative_assigned (list[int] | None): Optional running integer assignments
+                updated in place across strata.
+
+        Returns:
+            list[int]: Non-negative integer quotas summing to ``n_items``.
+
+        Raises:
+            ValueError: If ``weights`` is empty or sums to ``<= 0``.
+        """
+        n_cats = len(weights)
+        if n_cats == 0:
+            raise ValueError("weights must be non-empty.")
+        total_w = float(sum(float(w) for w in weights))
+        if total_w <= 0.0:
+            raise ValueError(f"weights must have strictly positive sum, got {total_w}.")
+        if n_items <= 0:
+            return [0] * n_cats
+
+        probs = [float(w) / total_w for w in weights]
+        exacts = [float(n_items) * p for p in probs]
+        quotas = [int(math.floor(e + 1e-12)) for e in exacts]
+        while sum(quotas) > n_items:
+            max_idx = max(range(n_cats), key=lambda idx: quotas[idx] - exacts[idx])
+            quotas[max_idx] -= 1
+
+        rem = int(n_items - sum(quotas))
+        tie_order = list(range(n_cats))
+        rng.shuffle(tie_order)
+        tie_rank = [0] * n_cats
+        for rank_pos, orig_idx in enumerate(tie_order):
+            tie_rank[orig_idx] = rank_pos
+
+        if rem > 0:
+            def _deficit_key(idx: int) -> tuple[float, int]:
+                prev_exp = cumulative_expected[idx] if cumulative_expected is not None else 0.0
+                prev_ass = cumulative_assigned[idx] if cumulative_assigned is not None else 0
+                deficit = (prev_exp + exacts[idx]) - float(prev_ass + quotas[idx])
+                return (round(deficit, 9), tie_rank[idx])
+
+            ranked_cats = sorted(range(n_cats), key=_deficit_key, reverse=True)
+            for idx in ranked_cats[:rem]:
+                quotas[idx] += 1
+
+        if cumulative_expected is not None:
+            for idx in range(n_cats):
+                cumulative_expected[idx] += exacts[idx]
+        if cumulative_assigned is not None:
+            for idx in range(n_cats):
+                cumulative_assigned[idx] += quotas[idx]
+
+        return quotas
+
+    def _build_eval_mic_assignments(self) -> dict[str, tuple[list[int], str | None]]:
+        """Pre-computes stratified ``val``/``test`` microphone or sub-array assignments.
+
+        Stratifies recordings jointly by ``(candidate_pool, reverb_condition)`` so that
+        every reverberation condition (when present) and the full evaluation split both
+        receive deterministically balanced quantities across microphone counts ``M`` or
+        ``named_mic_arrays`` (within ``+-1`` scenario for uniform distributions).
+
+        Returns:
+            dict[str, tuple[list[int], str | None]]: Mapping ``key -> (mic_indices, array_name)``.
+        """
+        if self.split == "train" or not self.valid_keys:
+            return {}
+        if self.mic_count_probs is None and self.named_mic_arrays is None:
+            return {}
+
+        groups_by_pool: dict[
+            tuple[Any, ...], dict[str, Any]
+        ] = {}
+        reverb_present = False
+        for key in sorted(self.valid_keys):
+            m_avail = self.recording_num_mics[key]
+            base_meta = self.meta_data.get(key, {})
+            base_sp = (
+                base_meta.get("scenario_params", {})
+                if isinstance(base_meta, dict)
+                else {}
+            )
+            raw_rev = base_sp.get("reverb_condition") if isinstance(base_sp, dict) else None
+            rev_label = str(raw_rev) if raw_rev is not None else ""
+            if rev_label:
+                reverb_present = True
+
+            if self.named_mic_arrays is not None:
+                cands, weights = self._get_eligible_named_array_candidates(key, m_avail)
+                sig: tuple[Any, ...] = (
+                    "named",
+                    tuple((name, tuple(idxs)) for name, idxs in cands),
+                )
+            else:
+                assert self.mic_count_probs is not None
+                elig = [
+                    (m, p)
+                    for m, p in self.mic_count_probs.items()
+                    if m <= m_avail and p > 0.0
+                ]
+                if elig:
+                    cands = [(str(m), [int(m)]) for m, _ in elig]
+                    weights = [float(p) for _, p in elig]
+                else:
+                    cands = [(str(m_avail), [int(m_avail)])]
+                    weights = [1.0]
+                sig = ("count", tuple(c[0] for c in cands))
+
+            if sig not in groups_by_pool:
+                groups_by_pool[sig] = {
+                    "cands": cands,
+                    "weights": weights,
+                    "by_reverb": {},
+                }
+            groups_by_pool[sig]["by_reverb"].setdefault(rev_label, []).append(key)
+
+        assignments: dict[str, tuple[list[int], str | None]] = {}
+        global_summary: dict[str, int] = {}
+        cell_summary: dict[tuple[str, str], int] = {}
+
+        for pool_idx, sig in enumerate(sorted(groups_by_pool.keys())):
+            pool_info = groups_by_pool[sig]
+            cands = pool_info["cands"]
+            weights = pool_info["weights"]
+            n_cats = len(cands)
+            cum_expected = [0.0] * n_cats
+            cum_assigned = [0] * n_cats
+
+            for rev_label in sorted(pool_info["by_reverb"].keys()):
+                stratum_keys = sorted(pool_info["by_reverb"][rev_label])
+                stratum_rng = self._make_recording_rng(
+                    self.seed, self.split, f"__eval_quota__:{pool_idx}:{rev_label}"
+                )
+                quotas = self._allocate_deterministic_quotas(
+                    n_items=len(stratum_keys),
+                    weights=weights,
+                    rng=stratum_rng,
+                    cumulative_expected=cum_expected,
+                    cumulative_assigned=cum_assigned,
+                )
+                slots: list[int] = []
+                for cat_idx, q in enumerate(quotas):
+                    slots.extend([cat_idx] * q)
+                stratum_rng.shuffle(slots)
+
+                for key, cat_idx in zip(stratum_keys, slots):
+                    cat_label, cat_val = cands[cat_idx]
+                    if self.named_mic_arrays is not None:
+                        assignments[key] = (list(cat_val), str(cat_label))
+                        summary_key = str(cat_label)
+                    else:
+                        m_target = int(cat_val[0])
+                        m_avail = self.recording_num_mics[key]
+                        if m_target >= m_avail:
+                            mic_list = list(range(m_avail))
+                        else:
+                            rec_rng = self._make_recording_rng(self.seed, self.split, key)
+                            mic_list = sorted(rec_rng.sample(range(m_avail), m_target))
+                        assignments[key] = (mic_list, None)
+                        summary_key = f"M={m_target}"
+
+                    global_summary[summary_key] = global_summary.get(summary_key, 0) + 1
+                    if rev_label:
+                        cell_summary[(rev_label, summary_key)] = (
+                            cell_summary.get((rev_label, summary_key), 0) + 1
+                        )
+
+        mode_label = "named_mic_arrays" if self.named_mic_arrays is not None else "mic_count_probs"
+        if reverb_present and cell_summary:
+            log.info(
+                f"[{self.split}] Stratified {mode_label} across {len(assignments)} recordings: "
+                f"global={dict(sorted(global_summary.items()))}, "
+                f"by_reverb_and_mic={dict(sorted(cell_summary.items()))}"
+            )
+        else:
+            log.info(
+                f"[{self.split}] Stratified {mode_label} across {len(assignments)} recordings: "
+                f"{dict(sorted(global_summary.items()))}"
+            )
+        return assignments
+
     def _sample_mic_selection(
         self,
         key: str,
@@ -541,37 +797,7 @@ class DynamicChunkDataset(Dataset):
                 is compatible with recording ``key``.
         """
         if self.named_mic_arrays is not None:
-            base_meta = self.meta_data.get(key, {})
-            base_sp = base_meta.get("scenario_params", {}) if isinstance(base_meta, dict) else {}
-            base_arr = base_sp.get("microphone_array") if isinstance(base_sp, dict) else None
-
-            candidates: list[tuple[str, list[int]]] = []
-            cand_weights: list[float] = []
-            if (
-                isinstance(base_arr, str)
-                and base_arr in MICROPHONE_CHANNEL_MAPPING
-                and len(MICROPHONE_CHANNEL_MAPPING[base_arr]) == m_avail
-            ):
-                phys_to_local = {
-                    int(ch): loc
-                    for loc, ch in enumerate(MICROPHONE_CHANNEL_MAPPING[base_arr])
-                }
-                for name, phys_idxs, prob in self.named_mic_arrays:
-                    if all(int(ch) in phys_to_local for ch in phys_idxs):
-                        local_idxs = [phys_to_local[int(ch)] for ch in phys_idxs]
-                        candidates.append((name, local_idxs))
-                        cand_weights.append(prob)
-            else:
-                for name, idxs, prob in self.named_mic_arrays:
-                    if all(0 <= int(ch) < m_avail for ch in idxs):
-                        candidates.append((name, [int(ch) for ch in idxs]))
-                        cand_weights.append(prob)
-
-            if not candidates:
-                raise ValueError(
-                    f"None of configured named_mic_arrays fit recording '{key}' "
-                    f"(m_avail={m_avail}, base_array={base_arr})."
-                )
+            candidates, cand_weights = self._get_eligible_named_array_candidates(key, m_avail)
             chosen_name, chosen_local = rng.choices(
                 candidates, weights=cand_weights, k=1
             )[0]
@@ -581,6 +807,56 @@ class DynamicChunkDataset(Dataset):
             return self._sample_mic_subset(m_avail, rng=rng), None
 
         return list(range(m_avail)), None
+
+    def _sample_single_channel_selection(
+        self,
+        key: str,
+        m_avail: int,
+        rng: random.Random | Any = random,
+    ) -> tuple[list[int], str | None]:
+        """Samples one channel restricted to any configured ``named_mic_arrays``.
+
+        Args:
+            key (str): Recording identifier in ``self.meta_data``.
+            m_avail (int): Number of physical channels present in the recording.
+            rng (random.Random | Any, optional): PRNG supporting ``choice``/``randrange``.
+
+        Returns:
+            tuple[list[int], str | None]: Single-element local channel list and optional
+                selected sub-array name.
+        """
+        if self.named_mic_arrays is not None:
+            if self.split != "train" and key in self._eval_mic_assignments:
+                sub_mics, arr_name = self._eval_mic_assignments[key]
+            else:
+                sub_mics, arr_name = self._sample_mic_selection(key, m_avail, rng=rng)
+            chosen_ch = int(rng.choice(sub_mics))
+            return [chosen_ch], arr_name
+        return [int(rng.randrange(m_avail))], None
+
+    def _get_test_single_channel_selections(
+        self,
+        key: str,
+        m_avail: int,
+    ) -> list[tuple[list[int], str | None]]:
+        """Resolves exhaustive single-channel test streams respecting ``named_mic_arrays``.
+
+        Args:
+            key (str): Recording identifier in ``self.meta_data``.
+            m_avail (int): Number of physical channels present in the recording.
+
+        Returns:
+            list[tuple[list[int], str | None]]: Ordered single-channel selections for
+                exhaustive test expansion.
+        """
+        if self.named_mic_arrays is not None:
+            if key in self._eval_mic_assignments:
+                sub_mics, arr_name = self._eval_mic_assignments[key]
+            else:
+                rng = self._make_recording_rng(self.seed, self.split, key)
+                sub_mics, arr_name = self._sample_mic_selection(key, m_avail, rng=rng)
+            return [([int(ch)], arr_name) for ch in sub_mics]
+        return [([int(ch)], None) for ch in range(m_avail)]
 
     def _resolve_effective_array_and_mic_ids(
         self,
@@ -877,6 +1153,7 @@ class DynamicChunkDataset(Dataset):
         self._grid_array_name_override = []
         self._grid_rec_id_override = []
         self._eval_recording_mic_indices = {}
+        self._eval_mic_assignments = self._build_eval_mic_assignments()
         if self.split != "train":
             min_valid_samples = (
                 int(self.transform.hop_length) if self.transform is not None else 1
@@ -897,27 +1174,41 @@ class DynamicChunkDataset(Dataset):
                 if self.single_channel_expansion:
                     if self.split == "val":
                         rng = self._make_recording_rng(self.seed, self.split, key)
-                        mic_list = [int(rng.randrange(m_avail))]
+                        mic_list, arr_name = self._sample_single_channel_selection(
+                            key, m_avail, rng=rng
+                        )
                         self._eval_recording_mic_indices[key] = mic_list
-                        rec_id = f"{key}_ch{mic_list[0]}"
+                        rep_ids, _ = self._resolve_effective_array_and_mic_ids(
+                            key, m_avail, mic_list, arr_name
+                        )
+                        ch_tag = rep_ids[0] if rep_ids else mic_list[0]
+                        rec_id = f"{key}_ch{ch_tag}"
                         for chunk_pos, s_idx in enumerate(starts):
                             is_last_chunk = chunk_pos == (num_chunks - 1)
                             self.grid.append((key, s_idx, is_last_chunk))
                             self._grid_mic_override.append(mic_list)
-                            self._grid_array_name_override.append(None)
+                            self._grid_array_name_override.append(arr_name)
                             self._grid_rec_id_override.append(rec_id)
                     else:
-                        for ch_idx in range(m_avail):
-                            mic_list = [int(ch_idx)]
-                            rec_id = f"{key}_ch{ch_idx}"
+                        for mic_list, arr_name in self._get_test_single_channel_selections(
+                            key, m_avail
+                        ):
+                            rep_ids, _ = self._resolve_effective_array_and_mic_ids(
+                                key, m_avail, mic_list, arr_name
+                            )
+                            ch_tag = rep_ids[0] if rep_ids else mic_list[0]
+                            rec_id = f"{key}_ch{ch_tag}"
                             for chunk_pos, s_idx in enumerate(starts):
                                 is_last_chunk = chunk_pos == (num_chunks - 1)
                                 self.grid.append((key, s_idx, is_last_chunk))
                                 self._grid_mic_override.append(mic_list)
-                                self._grid_array_name_override.append(None)
+                                self._grid_array_name_override.append(arr_name)
                                 self._grid_rec_id_override.append(rec_id)
                 else:
-                    if self.named_mic_arrays is not None or self.mic_count_probs is not None:
+                    if key in self._eval_mic_assignments:
+                        mic_list, arr_name = self._eval_mic_assignments[key]
+                        mic_list = list(mic_list)
+                    elif self.named_mic_arrays is not None or self.mic_count_probs is not None:
                         rng = self._make_recording_rng(self.seed, self.split, key)
                         mic_list, arr_name = self._sample_mic_selection(
                             key, m_avail, rng=rng
@@ -1036,7 +1327,9 @@ class DynamicChunkDataset(Dataset):
         if apply_aug:
             m_avail = self.recording_num_mics[key]
             if self.single_channel_expansion:
-                mic_indices = [int(random.randrange(m_avail))]
+                mic_indices, chosen_array_name = self._sample_single_channel_selection(
+                    key, m_avail, rng=random
+                )
             elif self.named_mic_arrays is not None or self.mic_count_probs is not None:
                 mic_indices, chosen_array_name = self._sample_mic_selection(
                     key, m_avail, rng=random
@@ -1082,11 +1375,14 @@ class DynamicChunkDataset(Dataset):
             start_idx = 0
             is_first_chunk = True
             is_last_chunk = True
-            recording_id = (
-                f"aug_{key}_ch{mic_indices[0]}_{idx}"
-                if self.single_channel_expansion
-                else f"aug_{key}_{idx}"
-            )
+            if self.single_channel_expansion:
+                rep_ids_aug, _ = self._resolve_effective_array_and_mic_ids(
+                    key, m_avail, mic_indices, chosen_array_name
+                )
+                ch_tag_aug = rep_ids_aug[0] if rep_ids_aug else mic_indices[0]
+                recording_id = f"aug_{key}_ch{ch_tag_aug}_{idx}"
+            else:
+                recording_id = f"aug_{key}_{idx}"
             base_meta = self.meta_data[key].copy()
         else:
             if self.split == "train":
@@ -1103,8 +1399,14 @@ class DynamicChunkDataset(Dataset):
                 is_last_chunk = (start_idx + self.chunk_samples) >= length
 
                 if self.single_channel_expansion:
-                    mic_indices = [int(random.randrange(m_avail))]
-                    recording_id = f"{key}_ch{mic_indices[0]}"
+                    mic_indices, chosen_array_name = self._sample_single_channel_selection(
+                        key, m_avail, rng=random
+                    )
+                    rep_ids_tr, _ = self._resolve_effective_array_and_mic_ids(
+                        key, m_avail, mic_indices, chosen_array_name
+                    )
+                    ch_tag_tr = rep_ids_tr[0] if rep_ids_tr else mic_indices[0]
+                    recording_id = f"{key}_ch{ch_tag_tr}"
                 elif (
                     self.named_mic_arrays is not None
                     or self.mic_count_probs is not None

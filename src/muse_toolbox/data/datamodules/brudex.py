@@ -1,10 +1,13 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 import logging
 from pathlib import Path
+import random
 from typing import Any
 
 import numpy as np
+from omegaconf import OmegaConf
 import torch
 from torch.utils.data import Dataset
 
@@ -134,6 +137,114 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
 
     # --- Implementation of Abstract Hooks ---
 
+    def _build_stratified_condition_schedule(self) -> list[tuple[str, str, str]]:
+        """Builds a deterministically balanced ``(reverb, mic_array, noise_type)`` schedule.
+
+        Guarantees equal scenario counts (within at most ``+-1``) across all configured
+        reverberation conditions in the split, and balances ``(microphone_array, noise_type)``
+        pairs within and across reverberation conditions before shuffling deterministically.
+
+        Returns:
+            list[tuple[str, str, str]]: Shuffled schedule of length ``self.num_scenarios``.
+
+        Raises:
+            ValueError: If reverberation conditions, microphone arrays, or noise types
+                are empty for the split.
+        """
+        n_total = int(self.num_scenarios)
+        if n_total <= 0:
+            return []
+
+        split_name = self._get_split_name()
+        reverb_conditions = (
+            self.train_reverb_conditions
+            if split_name == "train"
+            else (
+                self.val_reverb_conditions
+                if split_name == "val"
+                else self.test_reverb_conditions
+            )
+        )
+        noise_types = (
+            self.train_noise_types
+            if split_name == "train"
+            else (
+                self.val_noise_types if split_name == "val" else self.test_noise_types
+            )
+        )
+
+        reverbs = list(dict.fromkeys(str(r) for r in reverb_conditions))
+        mic_arrays = list(dict.fromkeys(str(a) for a in self.brudex_config.microphone_arrays))
+        noises = list(dict.fromkeys(str(n) for n in noise_types))
+
+        if not reverbs:
+            raise ValueError(f"No BRUDEX reverb_conditions configured for split '{split_name}'.")
+        if not mic_arrays:
+            raise ValueError(f"No BRUDEX microphone_arrays configured for split '{split_name}'.")
+        if not noises:
+            raise ValueError(f"No BRUDEX noise_types configured for split '{split_name}'.")
+
+        if self.seed is not None:
+            digest = hashlib.sha256(
+                f"{self.seed}:{self.id}:brudex_condition_schedule".encode("utf-8")
+            ).digest()
+            rng = random.Random(int.from_bytes(digest[:8], "big"))
+        else:
+            rng = random.Random()
+
+        n_rev = len(reverbs)
+        base_r, rem_r = divmod(n_total, n_rev)
+        extra_r = set(rng.sample(range(n_rev), rem_r)) if rem_r > 0 else set()
+        reverb_quotas = [base_r + (1 if idx in extra_r else 0) for idx in range(n_rev)]
+
+        pairs = [(arr, nt) for arr in mic_arrays for nt in noises]
+        n_pairs = len(pairs)
+        pair_totals = [0] * n_pairs
+        schedule: list[tuple[str, str, str]] = []
+        reverb_counts_summary: dict[str, int] = {}
+
+        for rev, rev_quota in zip(reverbs, reverb_quotas):
+            reverb_counts_summary[rev] = rev_quota
+            base_p, rem_p = divmod(rev_quota, n_pairs)
+            tie_order = list(range(n_pairs))
+            rng.shuffle(tie_order)
+            tie_rank = [0] * n_pairs
+            for rank_pos, orig_idx in enumerate(tie_order):
+                tie_rank[orig_idx] = rank_pos
+
+            ranked_pairs = sorted(
+                range(n_pairs),
+                key=lambda j: (pair_totals[j], tie_rank[j]),
+            )
+            extra_pairs = set(ranked_pairs[:rem_p])
+            for j, (arr, nt) in enumerate(pairs):
+                cell_quota = base_p + (1 if j in extra_pairs else 0)
+                pair_totals[j] += cell_quota
+                schedule.extend([(rev, arr, nt)] * cell_quota)
+
+        rng.shuffle(schedule)
+        log.info(
+            f"[BRUDEX/{split_name}] Stratified {n_total} scenarios across reverb conditions: "
+            f"{reverb_counts_summary}"
+        )
+        return schedule
+
+    def _construct_dataset(self) -> list[dict[str, Any]]:
+        """Constructs scenarios with stratified ``(reverb, mic_array, noise_type)`` quotas.
+
+        Returns:
+            list[dict[str, Any]]: List of scenario configuration dictionaries.
+        """
+        self._condition_schedule: list[tuple[str, str, str]] | None = (
+            self._build_stratified_condition_schedule()
+        )
+        self._condition_schedule_idx: int = 0
+        try:
+            return super()._construct_dataset()
+        finally:
+            self._condition_schedule = None
+            self._condition_schedule_idx = 0
+
     def _sample_scenario_parameters(self) -> dict[str, Any]:
         """
         Samples BRUDEX-specific acoustic parameters for a single scenario.
@@ -183,13 +294,7 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
         )  # Use self.config from parent
         num_sources = min(num_sources, self.num_available_speakers, len(doas))
 
-        sirs = sample_parameter(
-            (
-                -self.config.source_power_range / 2,
-                self.config.source_power_range / 2,
-            ),
-            num=num_sources,
-        )
+        sirs = self._sample_source_sirs(num_sources)
 
         if self.config.fix_seglen:
             fixed_time_between_events = sample_parameter(
@@ -198,18 +303,27 @@ class BrudexScenarioGeneratorDataset(BaseScenarioGenerator):
         else:
             fixed_time_between_events = 0.0
 
-        mic_array = sample_parameter(
-            self.brudex_config.microphone_arrays
-        )  # Use self.brudex_config
+        schedule = getattr(self, "_condition_schedule", None)
+        sched_idx = int(getattr(self, "_condition_schedule_idx", 0))
+        if schedule is not None and sched_idx < len(schedule):
+            reverb_cond, mic_array, noise_type = schedule[sched_idx]
+            self._condition_schedule_idx = sched_idx + 1
+        else:
+            reverb_cond = sample_parameter(reverb_conditions)
+            mic_array = sample_parameter(
+                self.brudex_config.microphone_arrays
+            )  # Use self.brudex_config
+            noise_type = sample_parameter(noise_types)
+
         return {
             "num_sources": num_sources,
             "signal_length": sample_parameter(
                 self.config.signal_lengths
             ),  # Use self.config
-            "reverb_condition": sample_parameter(reverb_conditions),
+            "reverb_condition": reverb_cond,
             "microphone_array": mic_array,
             "mic_pos": get_brudex_mic_pos(mic_array),
-            "noise_type": sample_parameter(noise_types),
+            "noise_type": noise_type,
             "snr": sample_parameter(self.config.snrs),  # Use self.config
             "sirs": sirs,
             "fixed_time_between_events": fixed_time_between_events,
@@ -382,11 +496,14 @@ class BrudexDataModule(BaseDataModule):
 
     def _get_allowed_keys_for_split(self, split: str) -> tuple[list[str] | None, str | None]:
         """Filters precomputed BRUDEX scenarios by configured split reverb conditions."""
-        split_filter = {
+        per_split = {
             "train": self.train_reverb_conditions,
             "val": self.val_reverb_conditions,
             "test": self.test_reverb_conditions,
-        }.get(split) or self.allowed_reverb_conditions
+        }.get(split)
+        split_filter = (
+            per_split if per_split is not None else self.allowed_reverb_conditions
+        )
 
         if split_filter is None:
             return None, None
@@ -448,7 +565,14 @@ class BrudexDataModule(BaseDataModule):
         database_root = self.data_dir / "databases"
 
         for db_name, db_config in self.clean_speech_databases_configs.items():
-            db_class_name = db_config.pop("class", None)
+            raw_cfg = (
+                OmegaConf.to_container(db_config, resolve=True)
+                if OmegaConf.is_config(db_config)
+                else dict(db_config)
+            )
+            assert isinstance(raw_cfg, dict)
+            cfg_copy = dict(raw_cfg)
+            db_class_name = cfg_copy.pop("class", None)
             if not db_class_name:
                 raise ValueError(
                     f"Config for speech DB '{db_name}' is missing 'class' key."
@@ -461,7 +585,7 @@ class BrudexDataModule(BaseDataModule):
                 self.clean_speech_dbs[db_name] = db_class(
                     root_dir=database_root,
                     signal_lengths=np.max(self.generation_config.signal_lengths),
-                    **db_config,
+                    **cfg_copy,
                 )
             else:
                 raise ImportError(
@@ -519,7 +643,7 @@ class BrudexDataModule(BaseDataModule):
         log.info(f"{indent}  Max Sources: {self.generation_config.max_sources}")
         log.info(f"{indent}  Signal Lengths: {self.generation_config.signal_lengths} [s]")
         log.info(f"{indent}  Initial Noise Only Duration: {self.generation_config.initial_noise_only_duration} [s]")
-        log.info(f"{indent}  Reverb Times: {self.brudex_config.reverb_conditions} [ms]")
+        log.info(f"{indent}  Reverb Conditions: {self.brudex_config.reverb_conditions}")
         log.info(f"{indent}  Microphone Arrays: {self.brudex_config.microphone_arrays}")
         log.info(f"{indent}  Train Noise Types: {self.brudex_config.noise_types[0]}")
         log.info(f"{indent}  Val Noise Types: {self.brudex_config.noise_types[1]}")

@@ -53,6 +53,8 @@ class ScenarioGenerationConfig:
     save_signal_components: bool = True
     compute_oracle_rtfs: bool = True
     save_rirs: bool = True
+    sir_std: float | None = None
+    sir_zero_mean: bool = True
 
 
 
@@ -189,6 +191,56 @@ class BaseScenarioGenerator(Dataset, ABC):
                     }
                 )
         return entries
+
+    def _sample_source_sirs(self, num_sources: int) -> list[float]:
+        """Samples per-source relative power offsets (SIRs) in dB.
+
+        Supports two sampling regimes configured via :class:`ScenarioGenerationConfig`:
+        1. **Uniform regime** (``sir_std is None``, legacy default): draws ``num_sources``
+           independent values uniformly from
+           ``[-source_power_range / 2, +source_power_range / 2]``.
+        2. **Clamped Gaussian regime** (``sir_std is not None``, Cornell et al. style):
+           draws ``num_sources`` values from ``N(0, sir_std**2)``, optionally centers
+           their sample mean to ``0.0 dB`` (when ``sir_zero_mean=True``) so the
+           scenario's nominal SNR remains unbiased across speakers, and clamps every
+           offset strictly into ``[-source_power_range / 2, +source_power_range / 2]``.
+
+        Args:
+            num_sources (int): Number of speakers in the scenario.
+
+        Returns:
+            list[float]: Per-source relative power offsets in dB of length ``num_sources``.
+
+        Raises:
+            ValueError: If ``source_power_range < 0`` or ``sir_std <= 0``.
+        """
+        if num_sources <= 0:
+            return []
+
+        power_range = float(self.config.source_power_range)
+        if power_range < 0.0:
+            raise ValueError(
+                f"source_power_range must be >= 0.0, got {self.config.source_power_range}."
+            )
+        half_range = power_range / 2.0
+        if half_range == 0.0:
+            return [0.0] * num_sources
+
+        if self.config.sir_std is None:
+            return [random.uniform(-half_range, half_range) for _ in range(num_sources)]
+
+        sir_std = float(self.config.sir_std)
+        if sir_std <= 0.0 or not math.isfinite(sir_std):
+            raise ValueError(
+                f"sir_std must be finite and > 0 when set, got {self.config.sir_std}."
+            )
+
+        raw = [random.gauss(0.0, sir_std) for _ in range(num_sources)]
+        if self.config.sir_zero_mean:
+            mean_val = sum(raw) / float(num_sources)
+            raw = [val - mean_val for val in raw]
+
+        return [max(-half_range, min(half_range, val)) for val in raw]
 
     # --- Abstract Hooks for Subclasses ---
 
@@ -682,8 +734,15 @@ class BaseScenarioGenerator(Dataset, ABC):
         source_activity_vad: dict[str, torch.Tensor] = {}
         total_samples = int(round(scenario_params["signal_length"] * self.sampling_frequency))
 
-        source_idx = 0
-        for source_id, signal in full_source_signals.items():
+        raw_sirs = list(scenario_params.get("sirs", []))
+        raw_sources = scenario_params.get("sources", [])
+        sir_by_id: dict[str, float] = {}
+        if isinstance(raw_sources, list):
+            for idx, src_meta in enumerate(raw_sources):
+                if isinstance(src_meta, dict) and "id" in src_meta and idx < len(raw_sirs):
+                    sir_by_id[str(src_meta["id"])] = float(raw_sirs[idx])
+
+        for source_idx, (source_id, signal) in enumerate(full_source_signals.items()):
             if precomputed_vads is not None and source_id in precomputed_vads:
                 vad = precomputed_vads[source_id].to(device=signal.device, dtype=torch.bool)
             else:
@@ -697,32 +756,43 @@ class BaseScenarioGenerator(Dataset, ABC):
                 ).squeeze()
             source_activity_vad[source_id] = vad
             norm_source = normalize_components(signal, vad=vad.unsqueeze(0))[0]
+            fallback_sir = float(raw_sirs[source_idx]) if source_idx < len(raw_sirs) else 0.0
+            sir_db = sir_by_id.get(str(source_id), fallback_sir)
             signal_components[source_id] = (
-                db2amp(torch.tensor(scenario_params["sirs"][source_idx])) * norm_source
+                db2amp(torch.tensor(sir_db, dtype=norm_source.dtype, device=norm_source.device))
+                * norm_source
             )
-            source_idx += 1
 
         if noise is not None:
             noise_vad = torch.ones(total_samples, dtype=torch.bool, device=noise.device)
             source_activity_vad["noise"] = noise_vad
             norm_noise = normalize_components(noise, vad=noise_vad.unsqueeze(0))[0]
             signal_components["noise"] = (
-                db2amp(torch.tensor(-scenario_params["snr"])) * norm_noise
+                db2amp(
+                    torch.tensor(
+                        float(scenario_params["snr"]),
+                        dtype=norm_noise.dtype,
+                        device=norm_noise.device,
+                    )
+                    * (-1.0)
+                )
+                * norm_noise
             )
 
-        if signal_components:
-            stacked_sources = torch.stack(
-                [s for s_id, s in signal_components.items() if s_id != "noise"]
-            )
-            noisy_signal = torch.sum(stacked_sources, dim=0) + signal_components.get(
-                "noise", 0
-            )
-        elif noise is not None:
+        speech_tensors = [
+            s for s_id, s in signal_components.items() if s_id != "noise"
+        ]
+        if speech_tensors:
+            stacked_sources = torch.stack(speech_tensors, dim=0)
+            noisy_signal = torch.sum(stacked_sources, dim=0)
+            if "noise" in signal_components:
+                noisy_signal = noisy_signal + signal_components["noise"]
+        elif "noise" in signal_components:
             noisy_signal = signal_components["noise"]
         else:
             log.warning(
                 f"Scenario {scenario_params.get('id', '')} has no active sources and no noise. "
-                "Generating 2-channel (stereo) silence."
+                "Cannot generate a silent signal."
             )
             raise RuntimeError(
                 f"Scenario {scenario_params.get('id', '')} has no active sources and no noise. "
