@@ -581,6 +581,29 @@ class BaseLitModel(pl.LightningModule):
         for ds_name, collection in self.test_metric_collections.items():
             per_dataset[ds_name] = collection.compute()
 
+        if self.test_metric_collections and "Macro_F1" not in overall_pooled:
+            per_ds_cms: list[torch.Tensor] = []
+            for collection in self.test_metric_collections.values():
+                for metric in collection.values():
+                    if hasattr(metric, "get_confusion_matrix"):
+                        cm_val = metric.get_confusion_matrix()
+                        if cm_val is not None:
+                            per_ds_cms.append(cm_val)
+                            break
+            if per_ds_cms:
+                from muse_toolbox.metrics.source_counting.confusionMatrix import (
+                    compute_classification_metrics_from_cm,
+                )
+
+                max_c = max(int(cm.shape[0]) for cm in per_ds_cms)
+                pooled_cm = torch.zeros((max_c, max_c), dtype=torch.int64)
+                for cm in per_ds_cms:
+                    c = int(cm.shape[0])
+                    pooled_cm[:c, :c] += cm.detach().cpu().to(torch.int64)
+                pooled_cls = compute_classification_metrics_from_cm(pooled_cm)
+                for k, v in pooled_cls.items():
+                    overall_pooled[k] = torch.tensor(v, dtype=torch.float32)
+
         overall_macro: dict[str, Any] = {}
         if per_dataset:
             all_keys: list[str] = []

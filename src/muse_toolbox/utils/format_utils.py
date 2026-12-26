@@ -147,6 +147,33 @@ def build_run_name(
             if causal_flag is not None:
                 parts.append("causal" if bool(causal_flag) else "noncausal")
 
+            has_ctx_cfg = any(
+                k in est_cfg
+                for k in ("past_context_frames", "future_context_frames", "chunk_size")
+            )
+            if has_ctx_cfg and (
+                est_cfg.get("past_context_frames") is not None
+                or est_cfg.get("chunk_size") is not None
+                or est_cfg.get("future_context_frames") is not None
+            ):
+                is_c = bool(causal_flag) if causal_flag is not None else False
+                raw_past = (
+                    est_cfg.get("past_context_frames")
+                    if est_cfg.get("past_context_frames") is not None
+                    else est_cfg.get("chunk_size")
+                )
+                past = 7 if raw_past is None else int(raw_past)
+                raw_fut = est_cfg.get("future_context_frames")
+                fut = (0 if is_c else past) if raw_fut is None else int(raw_fut)
+                n_ctx = past + 1 + fut
+                if is_c and n_ctx != 8:
+                    parts.append(f"ctx{n_ctx}")
+                elif not is_c:
+                    if past != fut:
+                        parts.append(f"ctx{past}p{fut}f")
+                    elif n_ctx != 15:
+                        parts.append(f"ctx{n_ctx}")
+
             subsample_val = est_cfg.get("subsample")
             if subsample_val is not None and int(subsample_val) != 1:
                 parts.append(f"sub{int(subsample_val)}")

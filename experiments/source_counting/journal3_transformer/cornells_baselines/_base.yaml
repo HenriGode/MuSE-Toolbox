@@ -22,6 +22,12 @@ trainer:
   max_epochs: 100
   precision: "bf16-mixed"
 
+model:
+  source_count_estimator:
+    past_context_frames: 7
+    future_context_frames: 7
+    subsample: 10
+
 resources:
   min_vram_gb: 8
   min_ram_gb: 48

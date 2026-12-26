@@ -724,3 +724,118 @@ def test_fast_prepared_scorer_gpu_ap_and_multiworker_parity(tmp_path: Path) -> N
         overwrite=False,
     )
     assert rep_skip.get("skipped_existing") is True
+
+
+def test_classification_metrics_from_cm_and_macro_f1_tuning(tmp_path: Path) -> None:
+    """Verifies CM P/R/F1 mathematical identities, ConfusionMatrix.compute(), and Macro_F1 tuning."""
+    import scripts.run_postprocessing as rp
+    from muse_toolbox.metrics.source_counting.confusionMatrix import (
+        ConfusionMatrix,
+        compute_classification_metrics_from_cm,
+    )
+    from muse_toolbox.utils.frame_outputs import FrameOutputBuffer
+
+    # Hand-crafted 3x3 confusion matrix (rows=true, cols=pred)
+    cm = np.array(
+        [
+            [50, 10, 0],   # row=60, rec=50/60, col=55, prec=50/55
+            [5, 20, 5],    # row=30, rec=20/30, col=30, prec=20/30
+            [0, 0, 10],    # row=10, rec=10/10, col=15, prec=10/15
+        ],
+        dtype=np.int64,
+    )
+    m = compute_classification_metrics_from_cm(cm)
+    expected_acc = 80.0 / 100.0
+    assert np.isclose(m["Micro_Precision"], expected_acc)
+    assert np.isclose(m["Micro_Recall"], expected_acc)
+    assert np.isclose(m["Micro_F1"], expected_acc)
+    assert np.isclose(m["Weighted_Recall"], expected_acc)
+    assert np.isclose(m["Macro_Recall"], m["Balanced_Accuracy"])
+
+    p0, r0 = 50.0 / 55.0, 50.0 / 60.0
+    p1, r1 = 20.0 / 30.0, 20.0 / 30.0
+    p2, r2 = 10.0 / 15.0, 10.0 / 10.0
+    f0 = 2 * p0 * r0 / (p0 + r0)
+    f1 = 2 * p1 * r1 / (p1 + r1)
+    f2 = 2 * p2 * r2 / (p2 + r2)
+    assert np.isclose(m["Precision_class_0"], p0)
+    assert np.isclose(m["Recall_class_0"], r0)
+    assert np.isclose(m["F1_class_0"], f0)
+    assert np.isclose(m["Macro_F1"], (f0 + f1 + f2) / 3.0)
+    assert np.isclose(m["Weighted_F1"], 0.6 * f0 + 0.3 * f1 + 0.1 * f2)
+
+    cm_metric = ConfusionMatrix(max_sources=2, stage="test")
+    preds = torch.cat(
+        [
+            torch.zeros(50),
+            torch.ones(10),
+            torch.zeros(5),
+            torch.ones(20),
+            torch.full((5,), 2),
+            torch.full((10,), 2),
+        ]
+    ).long()
+    tgts = torch.cat(
+        [torch.zeros(60), torch.ones(30), torch.full((10,), 2)]
+    ).long()
+    cm_metric.update([preds], [tgts], meta={}, dataloader_idx=0)
+    out = cm_metric.compute()
+    assert np.isclose(float(out["Macro_F1"].item()), m["Macro_F1"], atol=1e-6)
+    assert np.isclose(float(out["Micro_F1"].item()), m["Micro_F1"], atol=1e-6)
+    assert np.isclose(float(out["Weighted_F1"].item()), m["Weighted_F1"], atol=1e-6)
+
+    # Verify run_postprocessing supports --tune-objective Macro_F1 end-to-end
+    g = torch.Generator().manual_seed(123)
+    buf = FrameOutputBuffer(dtype="float32")
+    for idx in range(2):
+        logits = torch.randn(80, 5, generator=g)
+        tg = torch.randint(0, 5, (80,), generator=g)
+        buf.update([logits], [tg], {"recording_id": [f"r{idx}"], "num_mics": [8]})
+    run_dir = tmp_path / "exp" / "run_mf1" / "ts"
+    (run_dir / "logging" / ".hydra").mkdir(parents=True)
+    OmegaConf.save(
+        {
+            "transform": {
+                "frame_length": 0.025,
+                "frame_shift": 0.010,
+                "sampling_frequency": 16000,
+                "window_type": "hann",
+            },
+            "dataset": {"id": "ds_a", "generation_config": {"max_sources": 4}},
+            "model": {
+                "source_count_estimator": {"causal": True, "max_sources": 4},
+                "metrics_test": {
+                    "TolerantEventF1": {
+                        "tolerance_time": 1.0,
+                        "past_tolerance_time": 0.0,
+                        "causal_mode": "auto",
+                    }
+                },
+            },
+        },
+        run_dir / "logging" / ".hydra" / "config.yaml",
+    )
+    for sp in ("val", "test"):
+        buf.save_npz(
+            run_dir / sp / "predictions" / f"{sp}_frame_outputs.npz",
+            dataset_name="ds_a",
+            split=sp,
+            frame_shift_s=0.01,
+        )
+    rep = rp.tune_family_on_val_for_run(
+        run_dir=run_dir,
+        family="causal_ema",
+        objective="Macro_F1",
+        splits=["val", "test"],
+        overwrite=True,
+    )
+    grid_df = pd.read_csv(Path(rep["val"]) / "val_tuning_grid.csv")
+    assert "Macro_F1" in grid_df.columns
+    assert "Micro_F1" in grid_df.columns
+    assert "Weighted_F1" in grid_df.columns
+    assert (grid_df["objective"] == "Macro_F1").all()
+    sum_json = json.loads(
+        (Path(rep["test"]) / "postprocessor_summary.json").read_text(encoding="utf-8")
+    )
+    assert "Macro_F1" in sum_json["metrics_overall_pooled"]
+    assert "Weighted_Precision" in sum_json["metrics_overall_pooled"]

@@ -2,6 +2,7 @@ import logging
 from typing import Any
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import torch
 import wandb
@@ -10,6 +11,83 @@ from torchmetrics.classification import MulticlassConfusionMatrix
 from muse_toolbox.metrics.base_metric import BaseMetric
 
 log = logging.getLogger(__name__)
+
+
+def compute_classification_metrics_from_cm(
+    cm: np.ndarray | torch.Tensor | None,
+) -> dict[str, float]:
+    """Computes aggregate and per-class P/R/F1 metrics from a confusion matrix.
+
+    Follows the convention where rows represent ground-truth classes and columns
+    represent predicted classes. Macro-averages are computed over the set of
+    present ground-truth classes (``row_sums > 0``), matching ``Balanced_Accuracy``
+    and ``mAP``.
+
+    Args:
+        cm (np.ndarray | torch.Tensor | None): Square confusion matrix count array
+            of shape ``(C, C)``.
+
+    Returns:
+        dict[str, float]: Ordered dictionary containing ``Balanced_Accuracy``,
+            ``Macro_{Precision,Recall,F1}``, ``Micro_{Precision,Recall,F1}``,
+            ``Weighted_{Precision,Recall,F1}``, and per-class
+            ``{Precision,Recall,F1,Support}_class_{k}``, or ``{}`` if empty/invalid.
+    """
+    if cm is None:
+        return {}
+    cm_arr = (
+        cm.detach().cpu().numpy() if isinstance(cm, torch.Tensor) else np.asarray(cm)
+    )
+    cm_f = cm_arr.astype(np.float64, copy=False)
+    if cm_f.ndim != 2 or cm_f.shape[0] != cm_f.shape[1] or cm_f.size == 0:
+        return {}
+
+    total = float(cm_f.sum())
+    if total <= 0.0:
+        return {}
+
+    tp = np.diag(cm_f)
+    row_sums = cm_f.sum(axis=1)
+    col_sums = cm_f.sum(axis=0)
+    valid = row_sums > 0.0
+    if not np.any(valid):
+        return {}
+
+    recalls = np.divide(tp, row_sums, out=np.zeros_like(tp), where=row_sums > 0.0)
+    precisions = np.divide(tp, col_sums, out=np.zeros_like(tp), where=col_sums > 0.0)
+    denom = precisions + recalls
+    f1s = np.divide(
+        2.0 * precisions * recalls, denom, out=np.zeros_like(tp), where=denom > 0.0
+    )
+
+    micro = float(tp.sum() / total)
+    macro_p = float(np.mean(precisions[valid]))
+    macro_r = float(np.mean(recalls[valid]))
+    macro_f1 = float(np.mean(f1s[valid]))
+
+    weights = row_sums / total
+    weighted_p = float(np.sum(weights * precisions))
+    weighted_r = float(np.sum(weights * recalls))
+    weighted_f1 = float(np.sum(weights * f1s))
+
+    out: dict[str, float] = {
+        "Balanced_Accuracy": macro_r,
+        "Macro_Precision": macro_p,
+        "Macro_Recall": macro_r,
+        "Macro_F1": macro_f1,
+        "Micro_Precision": micro,
+        "Micro_Recall": micro,
+        "Micro_F1": micro,
+        "Weighted_Precision": weighted_p,
+        "Weighted_Recall": weighted_r,
+        "Weighted_F1": weighted_f1,
+    }
+    for k in range(cm_f.shape[0]):
+        out[f"Precision_class_{k}"] = float(precisions[k])
+        out[f"Recall_class_{k}"] = float(recalls[k])
+        out[f"F1_class_{k}"] = float(f1s[k])
+        out[f"Support_class_{k}"] = float(row_sums[k])
+    return out
 
 
 class ConfusionMatrix(BaseMetric):
@@ -115,11 +193,12 @@ class ConfusionMatrix(BaseMetric):
         self._logged_since_update = False
 
     def compute(self) -> dict[str, Any]:
-        """Computes the confusion matrix, caches raw counts, and logs a W&B image.
+        """Computes the confusion matrix, logs a W&B image, and returns P/R/F1 metrics.
 
         Returns:
-            dict[str, Any]: Empty dictionary because raw matrix tensors are not
-                suitable for scalar epoch logging.
+            dict[str, Any]: Scalar tensor dictionary containing Macro/Micro/Weighted
+                Precision, Recall, F1, ``Balanced_Accuracy``, and per-class metrics
+                derived from the integer confusion matrix counts.
         """
         if not self.enabled or not self.has_updates:
             return {}
@@ -141,7 +220,10 @@ class ConfusionMatrix(BaseMetric):
             plt.close(fig)  # Close the figure to free memory
             self._logged_since_update = True
 
-        return {}
+        cls_metrics = compute_classification_metrics_from_cm(self._last_conf_matrix)
+        return {
+            k: torch.tensor(v, dtype=torch.float32) for k, v in cls_metrics.items()
+        }
 
     def get_confusion_matrix(self) -> torch.Tensor | None:
         """Returns the integer confusion matrix counts tensor of shape ``(C, C)``.

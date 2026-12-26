@@ -101,6 +101,42 @@ def test_cornells_baselines_causalized_yaml_composition() -> None:
         assert spec.min_vram_gb == exp_vram
 
 
+def test_cornells_baselines_causalized_ctx15_sub5_and_sub10_yaml_composition() -> None:
+    """All 10 ctx15 causal YAMLs (sub5 & sub10) resolve exact names and VRAM hints."""
+    j3_dir = PROJECT_ROOT / "experiments" / "source_counting" / "journal3_transformer"
+    suites = [
+        (
+            j3_dir / "cornells_baselines_causalized_ctx15_sub5",
+            [
+                ("01_ami_8ch_logmel_causal_ctx15_sub5", "ami_8ch_logmel_transformer_causal_ctx15_sub5", 4.0),
+                ("02_ami_8ch_logmel_csipd_all28_early_causal_ctx15_sub5", "ami_8ch_logmel+csipd_transformer_early_causal_ctx15_sub5", 12.0),
+                ("03_ami_8ch_logmel_csipd_all28_film_causal_ctx15_sub5", "ami_8ch_logmel+csipd_transformer_film_causal_ctx15_sub5", 22.0),
+                ("04_ami_8ch_logmel_csipd_fur4_early_causal_ctx15_sub5", "ami_8ch_logmel+csipd_fur4_transformer_early_causal_ctx15_sub5", 8.0),
+                ("05_ami_8ch_logmel_csipd_fur4_film_causal_ctx15_sub5", "ami_8ch_logmel+csipd_fur4_transformer_film_causal_ctx15_sub5", 8.0),
+            ],
+        ),
+        (
+            j3_dir / "cornells_baselines_causalized_ctx15_sub10",
+            [
+                ("01_ami_8ch_logmel_causal_ctx15_sub10", "ami_8ch_logmel_transformer_causal_ctx15_sub10", 4.0),
+                ("02_ami_8ch_logmel_csipd_all28_early_causal_ctx15_sub10", "ami_8ch_logmel+csipd_transformer_early_causal_ctx15_sub10", 10.0),
+                ("03_ami_8ch_logmel_csipd_all28_film_causal_ctx15_sub10", "ami_8ch_logmel+csipd_transformer_film_causal_ctx15_sub10", 20.0),
+                ("04_ami_8ch_logmel_csipd_fur4_early_causal_ctx15_sub10", "ami_8ch_logmel+csipd_fur4_transformer_early_causal_ctx15_sub10", 8.0),
+                ("05_ami_8ch_logmel_csipd_fur4_film_causal_ctx15_sub10", "ami_8ch_logmel+csipd_fur4_transformer_film_causal_ctx15_sub10", 6.0),
+            ],
+        ),
+    ]
+    for suite_dir, expected_items in suites:
+        yaml_paths = collect_run_yaml_paths([suite_dir], PROJECT_ROOT)
+        assert [p.stem for p in yaml_paths] == [e[0] for e in expected_items]
+        specs = resolve_run_specs(yaml_paths, PROJECT_ROOT)
+        for spec, (_, exp_name, exp_vram) in zip(specs, expected_items):
+            assert spec.run_name == exp_name
+            assert spec.experiment_name == "J3_cornell_ami_baselines"
+            assert spec.dataset_dir_name == "ami"
+            assert spec.min_vram_gb == exp_vram
+
+
 def test_onyxia_filters_sm61_and_detects_free_2080ti() -> None:
     """Incompatible sm_61 GTX 1080 Ti GPUs are skipped cleanly in favor of RTX 2080 Ti."""
     gpu_csv = "\n".join(

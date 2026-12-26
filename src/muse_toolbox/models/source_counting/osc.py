@@ -169,6 +169,7 @@ class OSCmodule(BaseLitModel):
         }
         self._predict_pp_state: dict[tuple[int, str], Any] = {}
         self._predict_pp_buffer: dict[tuple[int, str], list[torch.Tensor]] = {}
+        self._warned_causal_burnin_checks: set[tuple[str, str]] = set()
 
         self.num_params = self.count_parameters()
 
@@ -578,6 +579,59 @@ class OSCmodule(BaseLitModel):
                 emitted_tgt = (
                     tgt_i[burnin_frames:valid_len] if tgt_i is not None else None
                 )
+                if is_same_stream and emitted_est.shape[0] > 0:
+                    past_ctx = int(
+                        getattr(
+                            self.source_count_estimator,
+                            "past_context_frames",
+                            getattr(self.source_count_estimator, "chunk_size", 0),
+                        )
+                        or 0
+                    )
+                    sub = int(getattr(self.source_count_estimator, "subsample", 1) or 1)
+                    if (
+                        past_ctx > 0
+                        and burnin_frames < 4 * past_ctx
+                        and (step_type, "margin") not in self._warned_causal_burnin_checks
+                    ):
+                        self._warned_causal_burnin_checks.add((step_type, "margin"))
+                        if burnin_frames <= past_ctx:
+                            log.warning(
+                                "causal_burnin margin too small (%s): burnin_frames=%d <= "
+                                "past_context_frames=%d. Zero-padded context frames will leak "
+                                "into emitted predictions.",
+                                step_type,
+                                burnin_frames,
+                                past_ctx,
+                            )
+                        else:
+                            log.warning(
+                                "causal_burnin margin is narrow (%s): burnin_frames=%d < "
+                                "4 * past_context_frames (%d). Consider increasing "
+                                "eval_min_context_s for cleaner attention warmup.",
+                                step_type,
+                                burnin_frames,
+                                4 * past_ctx,
+                            )
+                    if (
+                        sub > 1
+                        and (configured_hop_frames % sub != 0 or burnin_frames % sub != 0)
+                        and (step_type, "subsample_grid")
+                        not in self._warned_causal_burnin_checks
+                    ):
+                        self._warned_causal_burnin_checks.add(
+                            (step_type, "subsample_grid")
+                        )
+                        log.warning(
+                            "causal_burnin subsampling grid mismatch (%s): "
+                            "hop_frames=%d, burnin_frames=%d, subsample=%d. "
+                            "Non-divisible hop or burn-in shifts ZOH subsampling block "
+                            "boundaries across consecutive chunks.",
+                            step_type,
+                            configured_hop_frames,
+                            burnin_frames,
+                            sub,
+                        )
                 new_end = max(prev_end, start_frame + valid_len)
                 if is_last_chunk:
                     self._eval_overlap_state[step_type] = None

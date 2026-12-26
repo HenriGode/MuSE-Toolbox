@@ -16,6 +16,9 @@ import torch
 import yaml
 
 from muse_toolbox.metrics.source_counting.average_precision import AveragePrecision
+from muse_toolbox.metrics.source_counting.confusionMatrix import (
+    compute_classification_metrics_from_cm,
+)
 from muse_toolbox.metrics.source_counting.eventF1 import (
     TolerantEventF1,
     _build_event_summary_tensors,
@@ -211,6 +214,7 @@ def _metrics_dict_to_float_row(
     mse: float,
     acc: float,
     loss: float | None = None,
+    cm: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Builds a scalar summary row matching :class:`SaveTestResultsCallback` order."""
     row: dict[str, Any] = {"dataset": dataset_label}
@@ -220,6 +224,8 @@ def _metrics_dict_to_float_row(
     for k, v in ef1_dict.items():
         if isinstance(v, torch.Tensor) and v.ndim == 0:
             row[k] = float(v.item())
+    if cm is not None:
+        row.update(compute_classification_metrics_from_cm(cm))
     row["MAE"] = float(mae)
     row["MSE"] = float(mse)
     row["Accuracy"] = float(acc)
@@ -571,9 +577,7 @@ def score_postprocessor_on_prepared_split(
     scalars["MAE"] = float(mae_sum / prepared.total_frames)
     scalars["MSE"] = float(mse_sum / prepared.total_frames)
     scalars["Accuracy"] = float(correct_sum / prepared.total_frames)
-    bacc = _extract_balanced_accuracy(cm)
-    if bacc is not None:
-        scalars["Balanced_Accuracy"] = bacc
+    scalars.update(compute_classification_metrics_from_cm(cm))
 
     dir_gt = tp_act + fn_act + tp_deact + fn_deact
     if dir_gt > 0:
@@ -852,7 +856,14 @@ def evaluate_postprocessor_on_dataset_streams(
         ds_loss = ds_loss_sum / ds_frames
 
         ds_row = _metrics_dict_to_float_row(
-            ds_name, ds_ap_dict, ds_ef1_dict, ds_mae, ds_mse, ds_acc, loss=ds_loss
+            ds_name,
+            ds_ap_dict,
+            ds_ef1_dict,
+            ds_mae,
+            ds_mse,
+            ds_acc,
+            loss=ds_loss,
+            cm=ds_cm,
         )
         ds_ev_df = ds_ef1.get_events_dataframe()
         ds_ex_ev_df = ds_ef1.get_exact_events_dataframe()
@@ -899,6 +910,9 @@ def evaluate_postprocessor_on_dataset_streams(
     ]
     if multi_ds:
         assert pooled_ef1 is not None
+        combined_cm = _compute_cm_from_arrays(
+            all_preds, all_targets, pooled_max_sources + 1
+        )
         pooled_ap_dict = pooled_ap.compute() if (compute_ap and pooled_ap is not None) else {}
         pooled_ef1_dict = pooled_ef1.compute()
         pooled_row = _metrics_dict_to_float_row(
@@ -909,6 +923,7 @@ def evaluate_postprocessor_on_dataset_streams(
             pooled_mse_sum / pooled_frames,
             pooled_correct_sum / pooled_frames,
             loss=pooled_loss_sum / pooled_frames,
+            cm=combined_cm,
         )
         summary_rows.append(pooled_row)
 
@@ -926,9 +941,6 @@ def evaluate_postprocessor_on_dataset_streams(
                 macro_row[k] = float(np.mean(vals))
         summary_rows.append(macro_row)
 
-        combined_cm = _compute_cm_from_arrays(
-            all_preds, all_targets, pooled_max_sources + 1
-        )
         combined_events_df = pooled_ef1.get_events_dataframe()
         combined_exact_events_df = pooled_ef1.get_exact_events_dataframe()
         direct_dir_fp_gt, direct_ex_fp_gt = pooled_ef1.get_fp_to_gt_ratios()

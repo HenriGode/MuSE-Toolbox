@@ -542,3 +542,217 @@ def test_include_sad_tensors_toggle_preserves_loss_eval_and_metrics(tmp_path: Pa
         osc._metric_step(processed, 0, "val", prepared=prepared)
         computed = osc.metric_collections["val"].compute()
         assert "mAP" in computed and "Accuracy" in computed
+
+
+def test_context_window_parity_and_causal_burnin_guards(caplog: Any) -> None:
+    """Verifies explicit past/future context parity, legacy fallback, and burn-in guards."""
+    import logging
+
+    from muse_toolbox.models.components.feature_extractors import (
+        CSIPD_Feature_Extractor,
+        LogMel_Feature_Extractor,
+    )
+    from muse_toolbox.models.source_counting.estimators.transformer_estimator import (
+        CatPoolNorm,
+        FusionTransformerEstimator,
+        TransformerEstimator,
+    )
+    from muse_toolbox.models.source_counting.osc import OSCmodule
+
+    tf = STFTtransform(
+        sampling_frequency=16000, frame_length=0.025, frame_shift=0.010
+    )
+
+    # 1. Exact 1.000x parameter parity between NC (7p+1+7f=15) and C (14p+1+0f=15)
+    est_nc = TransformerEstimator(
+        input_dim=80,
+        transform=tf,
+        max_sources=4,
+        causal=False,
+        past_context_frames=7,
+        future_context_frames=7,
+        subsample=10,
+    )
+    est_c15 = TransformerEstimator(
+        input_dim=80,
+        transform=tf,
+        max_sources=4,
+        causal=True,
+        past_context_frames=14,
+        future_context_frames=0,
+        subsample=5,
+    )
+    assert est_nc.context_frames == 15
+    assert est_c15.context_frames == 15
+    assert sum(p.numel() for p in est_nc.parameters()) == sum(
+        p.numel() for p in est_c15.parameters()
+    )
+    cfg_c15 = est_c15.get_config()
+    assert cfg_c15["past_context_frames"] == 14
+    assert cfg_c15["future_context_frames"] == 0
+    assert cfg_c15["context_frames"] == 15
+    assert cfg_c15["chunk_size"] == 14
+
+    cond_fe = CSIPD_Feature_Extractor(transform=tf, mode="furthest", num_pairs=4)
+    fest_nc = FusionTransformerEstimator(
+        input_dim=80,
+        cond_input_dim=cond_fe.feature_dim,
+        transform=tf,
+        max_sources=4,
+        cond_num_channels=4,
+        fusion_mode="early",
+        causal=False,
+        past_context_frames=7,
+        future_context_frames=7,
+        subsample=10,
+    )
+    fest_c15 = FusionTransformerEstimator(
+        input_dim=80,
+        cond_input_dim=cond_fe.feature_dim,
+        transform=tf,
+        max_sources=4,
+        cond_num_channels=4,
+        fusion_mode="early",
+        causal=True,
+        past_context_frames=14,
+        future_context_frames=0,
+        subsample=5,
+    )
+    assert sum(p.numel() for p in fest_nc.parameters()) == sum(
+        p.numel() for p in fest_c15.parameters()
+    )
+
+    # 2. Causal mode rejects future_context_frames > 0
+    try:
+        CatPoolNorm(
+            input_dim=16,
+            causal=True,
+            past_context_frames=7,
+            future_context_frames=2,
+            subsample=1,
+        )
+        raise AssertionError("Expected ValueError for causal future_context_frames > 0")
+    except ValueError:
+        pass
+
+    # 3. Legacy chunk_size fallback matches explicit arguments identically
+    cpn_legacy = CatPoolNorm(input_dim=8, chunk_size=7, subsample=5, causal=True)
+    cpn_explicit = CatPoolNorm(
+        input_dim=8,
+        past_context_frames=7,
+        future_context_frames=0,
+        subsample=5,
+        causal=True,
+    )
+    assert cpn_legacy.context_frames == cpn_explicit.context_frames == 8
+    assert cpn_legacy.past_context_frames == 7
+    assert cpn_legacy.future_context_frames == 0
+
+    # 3b. Bit-exact forward + backward parity of unfold stride=(sub, 1) vs stride=(1, 1) + [::sub]
+    for sub in (1, 5, 10):
+        torch.manual_seed(17 + sub)
+        cpn = CatPoolNorm(
+            input_dim=8,
+            past_context_frames=14,
+            future_context_frames=0,
+            subsample=sub,
+            causal=True,
+        )
+        x_base = torch.randn(2, 8, 70, dtype=torch.float32)
+        x_fast = x_base.clone().requires_grad_(True)
+        x_ref = x_base.clone().requires_grad_(True)
+
+        y_fast = cpn(x_fast)
+        x_pad = torch.nn.functional.pad(x_ref, (14, 0))
+        u_ref = torch.nn.functional.unfold(
+            x_pad.unsqueeze(-1), kernel_size=(15, 1), padding=0, stride=(1, 1)
+        )
+        if sub > 1:
+            u_ref = u_ref[..., ::sub]
+        y_ref = cpn.norm(u_ref.transpose(1, 2)).transpose(1, 2)
+
+        assert torch.equal(y_fast, y_ref), f"Forward mismatch for sub={sub}"
+        upstream = torch.randn_like(y_fast)
+        (y_fast * upstream).sum().backward()
+        (y_ref * upstream).sum().backward()
+        assert x_fast.grad is not None and x_ref.grad is not None
+        assert torch.allclose(x_fast.grad, x_ref.grad, atol=1e-6, rtol=1e-6), (
+            f"Backward gradient mismatch for sub={sub}"
+        )
+
+    # 4. causal_burnin warnings: zero warnings on aligned 7s/2s (burnin=200, hop=500),
+    #    one-time warnings on narrow margin or non-divisible burn-in/hop.
+    def _build_dummy_processed(start_sample: int, hop_samples: int, n_frames: int) -> dict[str, Any]:
+        return {
+            "estimates": torch.zeros((1, n_frames, 5), dtype=torch.float32),
+            "time_lengths": torch.tensor([n_frames * 160], dtype=torch.long),
+            "meta": {
+                "recording_id": ["rec_a"],
+                "start_sample": [start_sample],
+                "hop_samples": [hop_samples],
+                "is_last_chunk": [False],
+                "source_count": [torch.zeros((n_frames,), dtype=torch.long)],
+            },
+        }
+
+    fe = LogMel_Feature_Extractor(transform=tf, mode="ref", ref_channel=0, n_mels=80)
+    for sub in (1, 5, 10):
+        osc_ok = OSCmodule(
+            transform=tf,
+            feature_extractor=fe,
+            source_count_estimator=TransformerEstimator(
+                input_dim=80,
+                transform=tf,
+                max_sources=4,
+                causal=True,
+                past_context_frames=14,
+                future_context_frames=0,
+                subsample=sub,
+                embed_dim=32,
+                n_heads=4,
+                ff_inner=64,
+                n_layers=1,
+            ),
+        )
+        with caplog.at_level(logging.WARNING, logger="muse_toolbox.models.source_counting.osc"):
+            caplog.clear()
+            osc_ok._prepare_eval_estimates_and_targets(
+                _build_dummy_processed(0, 500 * 160, 700), "val"
+            )
+            osc_ok._prepare_eval_estimates_and_targets(
+                _build_dummy_processed(500 * 160, 500 * 160, 700), "val"
+            )
+        assert not [r for r in caplog.records if "causal_burnin" in r.message]
+
+    osc_warn = OSCmodule(
+        transform=tf,
+        feature_extractor=fe,
+        source_count_estimator=TransformerEstimator(
+            input_dim=80,
+            transform=tf,
+            max_sources=4,
+            causal=True,
+            past_context_frames=14,
+            future_context_frames=0,
+            subsample=5,
+            embed_dim=32,
+            n_heads=4,
+            ff_inner=64,
+            n_layers=1,
+        ),
+    )
+    with caplog.at_level(logging.WARNING, logger="muse_toolbox.models.source_counting.osc"):
+        caplog.clear()
+        osc_warn._prepare_eval_estimates_and_targets(
+            _build_dummy_processed(0, 103 * 160, 130), "val"
+        )
+        osc_warn._prepare_eval_estimates_and_targets(
+            _build_dummy_processed(103 * 160, 103 * 160, 130), "val"
+        )
+        osc_warn._prepare_eval_estimates_and_targets(
+            _build_dummy_processed(206 * 160, 103 * 160, 130), "val"
+        )
+    msgs = [r.message for r in caplog.records if "causal_burnin" in r.message]
+    assert len(msgs) == 2
+    assert any("margin" in m for m in msgs)
+    assert any("subsampling grid" in m for m in msgs)

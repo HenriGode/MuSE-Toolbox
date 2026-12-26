@@ -86,6 +86,9 @@ import pandas as pd
 import torch
 from tqdm import tqdm
 
+from muse_toolbox.metrics.source_counting.confusionMatrix import (
+    compute_classification_metrics_from_cm,
+)
 from muse_toolbox.models.source_counting.postprocessors import (
     BasePostProcessor,
     CascadePostProcessor,
@@ -973,6 +976,15 @@ def tune_family_on_val_for_run(
                     "objective_score": primary,
                     "Accuracy": sc.get("Accuracy"),
                     "Balanced_Accuracy": sc.get("Balanced_Accuracy"),
+                    "Macro_Precision": sc.get("Macro_Precision"),
+                    "Macro_Recall": sc.get("Macro_Recall"),
+                    "Macro_F1": sc.get("Macro_F1"),
+                    "Micro_Precision": sc.get("Micro_Precision"),
+                    "Micro_Recall": sc.get("Micro_Recall"),
+                    "Micro_F1": sc.get("Micro_F1"),
+                    "Weighted_Precision": sc.get("Weighted_Precision"),
+                    "Weighted_Recall": sc.get("Weighted_Recall"),
+                    "Weighted_F1": sc.get("Weighted_F1"),
                     "MAE": sc.get("MAE"),
                     "F1score_overall": sc.get("F1score_overall"),
                     "F1score_exact_overall": sc.get("F1score_exact_overall"),
@@ -1091,13 +1103,11 @@ def export_cross_run_summary(
                 else rdf
             )
             rr = (pooled if not pooled.empty else rdf).iloc[0].to_dict()
-            bacc = None
+            raw_cls: dict[str, float] = {}
             if raw_cm.is_file():
                 cm = np.load(raw_cm).astype(np.float64)
-                rs = cm.sum(axis=1)
-                v = rs > 0
-                if np.any(v):
-                    bacc = float(np.mean(np.diag(cm)[v] / rs[v]))
+                raw_cls = compute_classification_metrics_from_cm(cm)
+            bacc = raw_cls.get("Balanced_Accuracy")
             rows.append(
                 {
                     "run": run_name,
@@ -1109,6 +1119,31 @@ def export_cross_run_summary(
                     "AP_OSD_pct": 100.0 * float(rr.get("AP_OSD", float("nan"))),
                     "Acc_pct": 100.0 * float(rr.get("Accuracy", float("nan"))),
                     "Bal_Acc_pct": 100.0 * bacc if bacc is not None else float("nan"),
+                    "Macro_P_pct": (
+                        100.0 * float(raw_cls["Macro_Precision"])
+                        if "Macro_Precision" in raw_cls
+                        else float("nan")
+                    ),
+                    "Macro_R_pct": (
+                        100.0 * float(raw_cls["Macro_Recall"])
+                        if "Macro_Recall" in raw_cls
+                        else float("nan")
+                    ),
+                    "Macro_F1_pct": (
+                        100.0 * float(raw_cls["Macro_F1"])
+                        if "Macro_F1" in raw_cls
+                        else float("nan")
+                    ),
+                    "Micro_F1_pct": (
+                        100.0 * float(raw_cls["Micro_F1"])
+                        if "Micro_F1" in raw_cls
+                        else float("nan")
+                    ),
+                    "Weighted_F1_pct": (
+                        100.0 * float(raw_cls["Weighted_F1"])
+                        if "Weighted_F1" in raw_cls
+                        else float("nan")
+                    ),
                     "MAE": float(rr.get("MAE", float("nan"))),
                     "Dir_F1_pct": 100.0 * float(rr.get("F1score_overall", float("nan"))),
                     "Dir_Delay_ms": 1000.0
@@ -1138,6 +1173,21 @@ def export_cross_run_summary(
                 m = payload.get("metrics_overall_pooled", {})
                 c = payload.get("causality", {})
                 pp_la_s = c.get("postprocessor_lookahead_s")
+                pp_cm_path = pp_dir / "results" / f"{split}_confusion_matrix.npy"
+                pp_cls = (
+                    compute_classification_metrics_from_cm(
+                        np.load(pp_cm_path).astype(np.float64)
+                    )
+                    if pp_cm_path.is_file()
+                    else {}
+                )
+
+                def _pp_pct(key: str) -> float:
+                    val = m.get(key)
+                    if val is None:
+                        val = pp_cls.get(key)
+                    return 100.0 * float(val) if val is not None else float("nan")
+
                 rows.append(
                     {
                         "run": run_name,
@@ -1150,11 +1200,12 @@ def export_cross_run_summary(
                         "mAP_pct": 100.0 * float(m.get("mAP", float("nan"))),
                         "AP_OSD_pct": 100.0 * float(m.get("AP_OSD", float("nan"))),
                         "Acc_pct": 100.0 * float(m.get("Accuracy", float("nan"))),
-                        "Bal_Acc_pct": (
-                            100.0 * float(m["Balanced_Accuracy"])
-                            if m.get("Balanced_Accuracy") is not None
-                            else float("nan")
-                        ),
+                        "Bal_Acc_pct": _pp_pct("Balanced_Accuracy"),
+                        "Macro_P_pct": _pp_pct("Macro_Precision"),
+                        "Macro_R_pct": _pp_pct("Macro_Recall"),
+                        "Macro_F1_pct": _pp_pct("Macro_F1"),
+                        "Micro_F1_pct": _pp_pct("Micro_F1"),
+                        "Weighted_F1_pct": _pp_pct("Weighted_F1"),
                         "MAE": float(m.get("MAE", float("nan"))),
                         "Dir_F1_pct": 100.0
                         * float(m.get("F1score_overall", float("nan"))),
@@ -1318,7 +1369,13 @@ def parse_args() -> argparse.Namespace:
         choices=[
             "F1score_exact_overall",
             "F1score_overall",
+            "Macro_F1",
+            "Micro_F1",
+            "Weighted_F1",
+            "Accuracy",
             "Balanced_Accuracy",
+            "Macro_Precision",
+            "Macro_Recall",
             "neg_MAE",
         ],
         default="F1score_exact_overall",

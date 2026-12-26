@@ -1724,6 +1724,44 @@ def test_run_name_furthest_pairs_and_resume_ckpt_wiring(tmp_path: Path) -> None:
             cfg_sub1.logger.name
             == "ami_8ch_logmel+csipd_fur4_transformer_early_causal"
         )
+        cfg_ctx15_sub5 = compose(
+            config_name="default",
+            overrides=[
+                "dataset=ami",
+                "dataset.only_8ch_circular=true",
+                "model=osc_fusion",
+                "model.source_count_estimator.fusion_mode=early",
+                "model.source_count_estimator.causal=true",
+                "model.source_count_estimator.past_context_frames=14",
+                "model.source_count_estimator.future_context_frames=0",
+                "model.source_count_estimator.subsample=5",
+                "model.cond_feature_extractor.mode=furthest",
+                "model.cond_feature_extractor.num_pairs=4",
+            ],
+        )
+        assert (
+            cfg_ctx15_sub5.logger.name
+            == "ami_8ch_logmel+csipd_fur4_transformer_early_causal_ctx15_sub5"
+        )
+        cfg_ctx15_sub10 = compose(
+            config_name="default",
+            overrides=[
+                "dataset=ami",
+                "dataset.only_8ch_circular=true",
+                "model=osc_fusion",
+                "model.source_count_estimator.fusion_mode=early",
+                "model.source_count_estimator.causal=true",
+                "model.source_count_estimator.past_context_frames=14",
+                "model.source_count_estimator.future_context_frames=0",
+                "model.source_count_estimator.subsample=10",
+                "model.cond_feature_extractor.mode=furthest",
+                "model.cond_feature_extractor.num_pairs=4",
+            ],
+        )
+        assert (
+            cfg_ctx15_sub10.logger.name
+            == "ami_8ch_logmel+csipd_fur4_transformer_early_causal_ctx15_sub10"
+        )
 
     # Verify load_audio works cleanly and test soundfile fallback path
     wav_path = tmp_path / "test.wav"

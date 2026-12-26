@@ -28,6 +28,8 @@ trainer:
 
 model:
   source_count_estimator:
+    past_context_frames: 7
+    future_context_frames: 0
     subsample: 1
 
 resources:

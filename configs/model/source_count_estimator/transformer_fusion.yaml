@@ -3,7 +3,8 @@ _partial_: true
 max_sources: ${dataset.generation_config.max_sources}
 fusion_mode: "early" # "early" (Cornell Fig. 3a concat after separate LN) or "film" (Cornell Fig. 3b late FiLM)
 causal: false # false: Cornell bidirectional baseline; true: strictly frame-causal
-chunk_size: 7 # Context frames C (bidirectional +/-C when causal=false; past-only T_c when causal=true)
+past_context_frames: 7 # Number of past STFT frames stacked before frame t
+future_context_frames: null # Number of future STFT frames stacked after frame t (null -> 0 when causal=true, past_context_frames when causal=false)
 subsample: 10 # Temporal subsampling factor S / T_sub (1 disables subsampling)
 embed_dim: 384
 n_heads: 4

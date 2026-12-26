@@ -1,0 +1,11 @@
+# @package _global_
+defaults:
+  - _base
+  - override /model: osc
+
+model:
+  source_count_estimator:
+    causal: true
+
+resources:
+  min_vram_gb: 4

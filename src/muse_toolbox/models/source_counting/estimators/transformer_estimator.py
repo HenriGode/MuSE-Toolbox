@@ -164,49 +164,119 @@ class PositionalEncoding(nn.Module):
         return self.dropout(x)
 
 
+def _resolve_context_window(
+    causal: bool,
+    past_context_frames: int | None = None,
+    future_context_frames: int | None = None,
+    chunk_size: int | None = None,
+) -> tuple[int, int]:
+    """Resolves past and future STFT context frame counts with legacy fallback.
+
+    Args:
+        causal (bool): Whether strict frame causality is enforced.
+        past_context_frames (int | None, optional): Number of preceding STFT frames
+            stacked before frame ``t``. Defaults to ``None``.
+        future_context_frames (int | None, optional): Number of subsequent STFT frames
+            stacked after frame ``t``. Must be ``0`` (or ``None``) when ``causal=True``.
+            Defaults to ``None``.
+        chunk_size (int | None, optional): Deprecated legacy alias for symmetric
+            half-window (non-causal) or past lookback (causal). Defaults to ``None``.
+
+    Returns:
+        tuple[int, int]: Resolved ``(past_context_frames, future_context_frames)``.
+
+    Raises:
+        ValueError: If any context count is negative or if ``causal=True`` is paired
+            with ``future_context_frames > 0``.
+    """
+    if past_context_frames is None and future_context_frames is None:
+        legacy_c = 7 if chunk_size is None else int(chunk_size)
+        if legacy_c < 0:
+            raise ValueError(f"chunk_size must be >= 0, got {chunk_size}")
+        return legacy_c, (0 if causal else legacy_c)
+
+    if past_context_frames is not None:
+        past = int(past_context_frames)
+    elif chunk_size is not None:
+        past = int(chunk_size)
+    else:
+        past = 7
+
+    if past < 0:
+        raise ValueError(f"past_context_frames must be >= 0, got {past}")
+
+    if future_context_frames is None:
+        future = 0 if causal else past
+    else:
+        future = int(future_context_frames)
+        if future < 0:
+            raise ValueError(f"future_context_frames must be >= 0, got {future}")
+        if causal and future != 0:
+            raise ValueError(
+                f"Causal estimator (causal=True) requires future_context_frames == 0, "
+                f"got {future}."
+            )
+
+    return past, future
+
+
 class CatPoolNorm(nn.Module):
     """Context stacking (cat), temporal subsampling (pool), and frame-wise LayerNorm stem.
 
     Implements the Cornell et al. (2022) cat-pool + LayerNorm input stem for both
-    bidirectional (``causal=False``) and strictly past-only (``causal=True``) modes.
+    bidirectional/asymmetric (``causal=False``) and strictly past-only (``causal=True``)
+    context windows spanning ``N_ctx = past_context_frames + 1 + future_context_frames``.
     """
 
     def __init__(
         self,
         input_dim: int,
-        chunk_size: int = 7,
+        chunk_size: int | None = None,
         subsample: int = 10,
         causal: bool = False,
+        past_context_frames: int | None = None,
+        future_context_frames: int | None = None,
     ) -> None:
         """Initializes the CatPoolNorm stem.
 
         Args:
             input_dim (int): Flattened per-frame feature dimension (``C * F``).
-            chunk_size (int, optional): Context window parameter ``C`` (bidirectional
-                ``+/-C`` when ``causal=False``, past-only ``T_c`` when ``causal=True``).
-                Defaults to ``7``.
+            chunk_size (int | None, optional): Deprecated legacy alias for context
+                window parameter ``C`` (bidirectional ``+/-C`` when ``causal=False``,
+                past-only ``T_c`` when ``causal=True``). Defaults to ``None``.
             subsample (int, optional): Temporal subsampling stride ``S`` / ``T_sub``.
                 Defaults to ``10``.
             causal (bool, optional): Enables past-only context stacking when ``True``.
                 Defaults to ``False``.
+            past_context_frames (int | None, optional): Number of past STFT frames
+                stacked before frame ``t``. Defaults to ``None``.
+            future_context_frames (int | None, optional): Number of future STFT frames
+                stacked after frame ``t`` (``0`` or ``None`` when ``causal=True``).
+                Defaults to ``None``.
 
         Raises:
-            ValueError: If ``chunk_size < 0`` or ``subsample < 1``.
+            ValueError: If context counts are negative, ``future_context_frames > 0``
+                in causal mode, or ``subsample < 1``.
         """
         super().__init__()
-        if chunk_size < 0:
-            raise ValueError(f"chunk_size must be >= 0, got {chunk_size}")
         if subsample < 1:
             raise ValueError(f"subsample must be >= 1, got {subsample}")
 
         self.input_dim = int(input_dim)
-        self.chunk_size = int(chunk_size)
         self.subsample = int(subsample)
         self.causal = bool(causal)
 
-        self.context_frames = (
-            (self.chunk_size + 1) if self.causal else (2 * self.chunk_size + 1)
+        past, future = _resolve_context_window(
+            causal=self.causal,
+            past_context_frames=past_context_frames,
+            future_context_frames=future_context_frames,
+            chunk_size=chunk_size,
         )
+        self.past_context_frames = past
+        self.future_context_frames = future
+        self.chunk_size = past
+
+        self.context_frames = self.past_context_frames + 1 + self.future_context_frames
         self.out_dim = self.input_dim * self.context_frames
         self.norm = nn.LayerNorm(self.out_dim)
 
@@ -221,22 +291,17 @@ class CatPoolNorm(nn.Module):
             torch.Tensor: Normalized subsampled context sequence of shape
                 ``(B, out_dim, T')``.
         """
-        if self.chunk_size > 0:
-            if self.causal:
-                x = torch.nn.functional.pad(x, (self.chunk_size, 0))
-                kernel_len = self.chunk_size + 1
-            else:
-                x = torch.nn.functional.pad(x, (self.chunk_size, self.chunk_size))
-                kernel_len = 2 * self.chunk_size + 1
-
+        if self.past_context_frames > 0 or self.future_context_frames > 0:
+            x = torch.nn.functional.pad(
+                x, (self.past_context_frames, self.future_context_frames)
+            )
             x = torch.nn.functional.unfold(
                 x.unsqueeze(-1),
-                kernel_size=(kernel_len, 1),
+                kernel_size=(self.context_frames, 1),
                 padding=0,
-                stride=(1, 1),
+                stride=(self.subsample, 1),
             )
-
-        if self.subsample > 1:
+        elif self.subsample > 1:
             x = x[..., :: self.subsample]
 
         return self.norm(x.transpose(1, 2)).transpose(1, 2)
@@ -409,7 +474,7 @@ class TransformerEstimator(BaseSourceCountEstimator):
         max_sources: int,
         num_input_channels: int = 1,
         causal: bool = False,
-        chunk_size: int = 7,
+        chunk_size: int | None = None,
         subsample: int = 10,
         embed_dim: int = 384,
         n_heads: int = 4,
@@ -417,6 +482,8 @@ class TransformerEstimator(BaseSourceCountEstimator):
         n_layers: int = 4,
         dropout: float = 0.2,
         max_seq_len: int = 5000,
+        past_context_frames: int | None = None,
+        future_context_frames: int | None = None,
     ) -> None:
         """Initializes the single-stream Transformer source count estimator.
 
@@ -428,8 +495,8 @@ class TransformerEstimator(BaseSourceCountEstimator):
                 flattened at the input pre-stage (``C * F``). Defaults to ``1``.
             causal (bool, optional): Selects strictly causal mode when ``True`` or
                 Cornell's non-causal baseline when ``False``. Defaults to ``False``.
-            chunk_size (int, optional): Context window parameter ``C`` / ``T_c``.
-                Defaults to ``7``.
+            chunk_size (int | None, optional): Deprecated legacy alias for context
+                window parameter ``C`` / ``T_c``. Defaults to ``None``.
             subsample (int, optional): Temporal subsampling factor ``S`` / ``T_sub``.
                 Defaults to ``10``.
             embed_dim (int, optional): Transformer bottleneck embedding width ``H``.
@@ -440,6 +507,11 @@ class TransformerEstimator(BaseSourceCountEstimator):
             dropout (float, optional): Dropout probability. Defaults to ``0.2``.
             max_seq_len (int, optional): Maximum supported positional encoding length.
                 Defaults to ``5000``.
+            past_context_frames (int | None, optional): Number of past STFT frames
+                stacked before frame ``t``. Defaults to ``None``.
+            future_context_frames (int | None, optional): Number of future STFT frames
+                stacked after frame ``t`` (must be ``0`` or ``None`` when ``causal=True``).
+                Defaults to ``None``.
         """
         super().__init__(
             input_dim=input_dim,
@@ -449,7 +521,16 @@ class TransformerEstimator(BaseSourceCountEstimator):
         )
 
         self.causal = bool(causal)
-        self.chunk_size = chunk_size
+        past, future = _resolve_context_window(
+            causal=self.causal,
+            past_context_frames=past_context_frames,
+            future_context_frames=future_context_frames,
+            chunk_size=chunk_size,
+        )
+        self.past_context_frames = past
+        self.future_context_frames = future
+        self.context_frames = past + 1 + future
+        self.chunk_size = past
         self.subsample = subsample
         self.embed_dim = embed_dim
         self.n_heads = n_heads
@@ -459,9 +540,10 @@ class TransformerEstimator(BaseSourceCountEstimator):
 
         self.cat_pool_norm = CatPoolNorm(
             input_dim=self.flat_input_dim,
-            chunk_size=chunk_size,
             subsample=subsample,
             causal=self.causal,
+            past_context_frames=self.past_context_frames,
+            future_context_frames=self.future_context_frames,
         )
         self.bottleneck = nn.Sequential(
             nn.Conv1d(self.cat_pool_norm.out_dim, embed_dim, 1)
@@ -497,6 +579,9 @@ class TransformerEstimator(BaseSourceCountEstimator):
             "max_sources": self.max_sources,
             "causal": self.causal,
             "chunk_size": self.chunk_size,
+            "past_context_frames": self.past_context_frames,
+            "future_context_frames": self.future_context_frames,
+            "context_frames": self.context_frames,
             "subsample": self.subsample,
             "embed_dim": self.embed_dim,
             "n_heads": self.n_heads,
@@ -520,8 +605,8 @@ class TransformerEstimator(BaseSourceCountEstimator):
         )
         log.info(f"{indent}  Causal Mode: {self.causal}")
         log.info(
-            f"{indent}  Chunk Size: {self.chunk_size} "
-            f"(Total Stacked: {self.cat_pool_norm.context_frames})"
+            f"{indent}  Context Frames (past / current / future -> N_ctx): "
+            f"{self.past_context_frames} / 1 / {self.future_context_frames} -> {self.context_frames}"
         )
         log.info(f"{indent}  Subsample Factor: {self.subsample}")
         log.info(f"{indent}  Embed Dim: {self.embed_dim}")
@@ -627,7 +712,7 @@ class FusionTransformerEstimator(BaseSourceCountEstimator):
         cond_num_channels: int = 1,
         fusion_mode: str = "early",
         causal: bool = False,
-        chunk_size: int = 7,
+        chunk_size: int | None = None,
         subsample: int = 10,
         embed_dim: int = 384,
         n_heads: int = 4,
@@ -635,6 +720,8 @@ class FusionTransformerEstimator(BaseSourceCountEstimator):
         n_layers: int = 4,
         dropout: float = 0.2,
         max_seq_len: int = 5000,
+        past_context_frames: int | None = None,
+        future_context_frames: int | None = None,
     ) -> None:
         """Initializes the dual-stream Early/Late-FiLM Transformer estimator.
 
@@ -653,8 +740,8 @@ class FusionTransformerEstimator(BaseSourceCountEstimator):
                 FiLM conditioning before each TE block). Defaults to ``"early"``.
             causal (bool, optional): Selects strictly causal mode when ``True`` or
                 Cornell's non-causal baseline when ``False``. Defaults to ``False``.
-            chunk_size (int, optional): Context window parameter ``C`` / ``T_c``.
-                Defaults to ``7``.
+            chunk_size (int | None, optional): Deprecated legacy alias for context
+                window parameter ``C`` / ``T_c``. Defaults to ``None``.
             subsample (int, optional): Temporal subsampling factor ``S`` / ``T_sub``.
                 Defaults to ``10``.
             embed_dim (int, optional): Transformer embedding width ``H``. Defaults to ``384``.
@@ -664,10 +751,15 @@ class FusionTransformerEstimator(BaseSourceCountEstimator):
             dropout (float, optional): Dropout probability. Defaults to ``0.2``.
             max_seq_len (int, optional): Maximum positional encoding length.
                 Defaults to ``5000``.
+            past_context_frames (int | None, optional): Number of past STFT frames
+                stacked before frame ``t``. Defaults to ``None``.
+            future_context_frames (int | None, optional): Number of future STFT frames
+                stacked after frame ``t`` (must be ``0`` or ``None`` when ``causal=True``).
+                Defaults to ``None``.
 
         Raises:
-            ValueError: If ``fusion_mode`` is not ``"early"`` or ``"film"``, or if
-                ``cond_num_channels < 1``.
+            ValueError: If ``fusion_mode`` is not ``"early"`` or ``"film"``, if
+                ``cond_num_channels < 1``, or if context counts are invalid.
         """
         super().__init__(
             input_dim=input_dim,
@@ -690,7 +782,16 @@ class FusionTransformerEstimator(BaseSourceCountEstimator):
         self.cond_flat_dim = self.cond_input_dim * self.cond_num_channels
         self.fusion_mode = mode
         self.causal = bool(causal)
-        self.chunk_size = chunk_size
+        past, future = _resolve_context_window(
+            causal=self.causal,
+            past_context_frames=past_context_frames,
+            future_context_frames=future_context_frames,
+            chunk_size=chunk_size,
+        )
+        self.past_context_frames = past
+        self.future_context_frames = future
+        self.context_frames = past + 1 + future
+        self.chunk_size = past
         self.subsample = subsample
         self.embed_dim = embed_dim
         self.n_heads = n_heads
@@ -700,15 +801,17 @@ class FusionTransformerEstimator(BaseSourceCountEstimator):
 
         self.spec_stem = CatPoolNorm(
             input_dim=self.flat_input_dim,
-            chunk_size=chunk_size,
             subsample=subsample,
             causal=self.causal,
+            past_context_frames=self.past_context_frames,
+            future_context_frames=self.future_context_frames,
         )
         self.cond_stem = CatPoolNorm(
             input_dim=self.cond_flat_dim,
-            chunk_size=chunk_size,
             subsample=subsample,
             causal=self.causal,
+            past_context_frames=self.past_context_frames,
+            future_context_frames=self.future_context_frames,
         )
 
         if self.fusion_mode == "early":
@@ -762,6 +865,9 @@ class FusionTransformerEstimator(BaseSourceCountEstimator):
             "fusion_mode": self.fusion_mode,
             "causal": self.causal,
             "chunk_size": self.chunk_size,
+            "past_context_frames": self.past_context_frames,
+            "future_context_frames": self.future_context_frames,
+            "context_frames": self.context_frames,
             "subsample": self.subsample,
             "embed_dim": self.embed_dim,
             "n_heads": self.n_heads,
@@ -792,8 +898,8 @@ class FusionTransformerEstimator(BaseSourceCountEstimator):
         )
         log.info(f"{indent}  Causal Mode: {self.causal}")
         log.info(
-            f"{indent}  Chunk Size: {self.chunk_size} "
-            f"(Total Stacked: {self.spec_stem.context_frames})"
+            f"{indent}  Context Frames (past / current / future -> N_ctx): "
+            f"{self.past_context_frames} / 1 / {self.future_context_frames} -> {self.context_frames}"
         )
         log.info(f"{indent}  Subsample Factor: {self.subsample}")
         log.info(f"{indent}  Embed Dim: {self.embed_dim}")
