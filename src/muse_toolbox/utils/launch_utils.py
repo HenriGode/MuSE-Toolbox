@@ -7,6 +7,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from hydra import compose, initialize_config_dir
@@ -413,6 +414,8 @@ def format_gpu_table(
         elif not g.is_idle(max_idle_used_mib):
             pid_note = f"pids={','.join(map(str, g.active_pids))}" if g.active_pids else "vram_used"
             status = f"BUSY ({pid_note})"
+        elif g.compute_cap < 8.0:
+            status = "FREE (no native bf16)"
         else:
             status = "FREE"
         mem_col = f"{g.memory_used_mib} / {g.memory_total_mib}"
@@ -577,3 +580,512 @@ def assign_runs_to_gpus(
         queues[best_gpu.index].append(run)
 
     return {gid: q for gid, q in sorted(queues.items()) if q}
+
+
+_SLURM_UNAVAILABLE_STATE_PREFIXES: tuple[str, ...] = (
+    "down",
+    "drain",
+    "drng",
+    "maint",
+    "fail",
+    "unk",
+    "reboot",
+    "power_down",
+    "future",
+    "reserved",
+)
+
+_SLURM_SELF_BLOCKED_REASON_PREFIXES: tuple[str, ...] = (
+    "Dependency",
+    "JobArrayTaskLimit",
+    "JobHeld",
+    "BeginTime",
+    "AssocMaxJobs",
+    "QOSMaxJobsPerUser",
+)
+
+_SLURM_GRES_GPU_RE = re.compile(r"(?:^|,)gpu:(?:([^:,()]+):)?(\d+)")
+_SLURM_TRES_GPU_RE = re.compile(r"(?:^|,)(?:gres[:/])?gpu(?::[^:,=]+)?[:=](\d+)", re.IGNORECASE)
+_SLURM_ARRAY_RANGE_RE = re.compile(r"_\[([^\]]+)\]$")
+
+
+@dataclass
+class SlurmNodeGpuInfo:
+    """Live Slurm telemetry snapshot for a single GPU compute node.
+
+    Attributes:
+        node: Slurm node hostname (e.g., ``"hfag001"``).
+        partitions: Ordered list of ``(partition_name, compact_timelimit)`` pairs.
+        state: Normalized lowercase Slurm node state (e.g., ``"idle"``, ``"mixed"``).
+        gpu_model: GPU model string(s), joined with ``"+"`` if heterogeneous.
+        gpus_total: Total GPUs configured on the node.
+        gpus_used: Currently allocated GPUs on the node.
+        cpus_used: Allocated CPU cores on the node.
+        cpus_total: Total CPU cores on the node.
+        mem_alloc_mib: Allocated host memory in MiB.
+        mem_total_mib: Total host memory in MiB.
+    """
+
+    node: str
+    partitions: list[tuple[str, str]]
+    state: str
+    gpu_model: str
+    gpus_total: int
+    gpus_used: int
+    cpus_used: int
+    cpus_total: int
+    mem_alloc_mib: int
+    mem_total_mib: int
+
+    def is_available(self) -> bool:
+        """Checks whether this node is eligible to schedule new jobs.
+
+        Returns:
+            bool: ``False`` when the node state indicates down, drain, maintenance,
+                failure, or otherwise unavailable status.
+        """
+        base_state = self.state.rstrip("*~#$!@%+^").lower()
+        return not any(
+            base_state.startswith(prefix) for prefix in _SLURM_UNAVAILABLE_STATE_PREFIXES
+        )
+
+    def gpus_free(self) -> int:
+        """Returns the number of schedulable free GPUs on this node.
+
+        Returns:
+            int: ``0`` if the node is unavailable, otherwise ``max(0, total - used)``.
+        """
+        if not self.is_available():
+            return 0
+        return max(0, self.gpus_total - self.gpus_used)
+
+
+@dataclass
+class SlurmQueueJob:
+    """Parsed Slurm queue entry representing a single job or unexpanded job array.
+
+    Attributes:
+        job_id: Slurm job ID string (may include array range suffix).
+        partition: Target partition name(s).
+        user: Submitting username.
+        name: Job name.
+        state: Compact Slurm state code (e.g., ``"R"``, ``"PD"``, ``"CG"``).
+        elapsed: Elapsed wall-clock time string.
+        time_limit: Requested wall-clock time limit string.
+        nodes: Requested node count.
+        cpus: Requested CPU count.
+        gpus_per_task: GPUs requested per job/array task (across ``nodes``).
+        array_tasks: Number of tasks represented by this row (``1`` if non-array).
+        total_gpus: Total GPUs represented (``gpus_per_task * array_tasks``).
+        nodelist_or_reason: Running node list or pending reason string.
+    """
+
+    job_id: str
+    partition: str
+    user: str
+    name: str
+    state: str
+    elapsed: str
+    time_limit: str
+    nodes: int
+    cpus: int
+    gpus_per_task: int
+    array_tasks: int
+    total_gpus: int
+    nodelist_or_reason: str
+
+    def is_waiting_for_resources(self) -> bool:
+        """Checks whether a pending job is actively waiting on cluster capacity.
+
+        Returns:
+            bool: ``True`` if ``state == "PD"`` and the pending reason is not a
+                self-blocked/held condition such as ``Dependency`` or ``JobArrayTaskLimit``.
+        """
+        if self.state != "PD":
+            return False
+        reason = self.nodelist_or_reason.strip().strip("()")
+        if not reason:
+            return True
+        return not any(
+            reason.startswith(prefix) for prefix in _SLURM_SELF_BLOCKED_REASON_PREFIXES
+        )
+
+
+def _format_slurm_timelimit(raw: str) -> str:
+    """Formats a Slurm time limit string compactly (e.g., ``21-00:00:00`` -> ``21d``)."""
+    text = raw.strip()
+    if text.lower() == "infinite":
+        return "inf"
+    if "-" in text:
+        day_part, time_part = text.split("-", 1)
+        hms = time_part.split(":")
+        if day_part.isdigit() and len(hms) == 3 and all(p.isdigit() for p in hms):
+            days, hours, mins, secs = int(day_part), int(hms[0]), int(hms[1]), int(hms[2])
+            if mins == 0 and secs == 0:
+                return f"{days}d" if hours == 0 else f"{days}d{hours}h"
+        return text
+    hms = text.split(":")
+    if len(hms) == 3 and all(p.isdigit() for p in hms):
+        hours, mins, secs = int(hms[0]), int(hms[1]), int(hms[2])
+        if mins == 0 and secs == 0:
+            return f"{hours}h"
+    return text
+
+
+def _parse_slurm_gres_gpus(gres_field: str) -> tuple[str, int]:
+    """Extracts GPU model name(s) and total GPU count from a Slurm GRES field."""
+    models: list[str] = []
+    total = 0
+    for match in _SLURM_GRES_GPU_RE.finditer(gres_field):
+        model = match.group(1) or "GPU"
+        count = int(match.group(2))
+        if model not in models:
+            models.append(model)
+        total += count
+    return ("+".join(models) if models else "GPU", total)
+
+
+def _count_slurm_array_tasks(job_id: str) -> int:
+    """Counts pending/active array tasks represented by a Slurm job ID string."""
+    match = _SLURM_ARRAY_RANGE_RE.search(job_id.strip())
+    if not match:
+        return 1
+    spec = match.group(1).split("%", 1)[0].strip()
+    if not spec:
+        return 1
+    total = 0
+    for token in spec.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        if "-" in item:
+            bounds_and_step = item.split(":", 1)
+            step = int(bounds_and_step[1]) if len(bounds_and_step) == 2 else 1
+            start_str, end_str = bounds_and_step[0].split("-", 1)
+            if start_str.isdigit() and end_str.isdigit() and step > 0:
+                start, end = int(start_str), int(end_str)
+                if end >= start:
+                    total += (end - start) // step + 1
+                    continue
+        elif item.isdigit():
+            total += 1
+            continue
+        log.debug("Could not parse Slurm array range token %r in job ID %r", item, job_id)
+        return 1
+    return max(1, total)
+
+
+def _parse_slurm_tres_gpus(tres_field: str, nodes: int) -> int:
+    """Extracts GPUs per job/task from Slurm ``%b`` (``TRES_PER_NODE``) field."""
+    cleaned = tres_field.strip()
+    if not cleaned or cleaned.upper() in {"N/A", "(NULL)"}:
+        return 0
+    gpus_per_node = 0
+    for match in _SLURM_TRES_GPU_RE.finditer(cleaned):
+        gpus_per_node += int(match.group(1))
+    if gpus_per_node == 0 and "gpu" in cleaned.lower():
+        gpus_per_node = 1
+    return gpus_per_node * max(1, nodes)
+
+
+def parse_slurm_sinfo_output(sinfo_text: str) -> list[SlurmNodeGpuInfo]:
+    """Parses Slurm ``sinfo -h -N`` output into deduplicated ``SlurmNodeGpuInfo`` entries.
+
+    Expected command format:
+        ``sinfo -h -N -p "<partitions>" -O "NodeList:24,Partition:24,StateLong:20,Time:16,Gres:64,GresUsed:80,CPUsState:28,Memory:16,AllocMem:16"``
+
+    Nodes appearing in multiple partitions (e.g., ``mpcg001`` in both ``mpcg.p`` and
+    ``all_gpu.p``) are deduplicated while retaining all ``(partition, timelimit)`` pairs.
+
+    Args:
+        sinfo_text: Raw stdout text from ``sinfo``.
+
+    Returns:
+        list[SlurmNodeGpuInfo]: Deduplicated GPU nodes sorted by node name.
+    """
+    nodes_by_name: dict[str, SlurmNodeGpuInfo] = {}
+    for line in sinfo_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) < 9:
+            log.warning("Skipping unexpected sinfo line (%d fields): %r", len(parts), stripped)
+            continue
+
+        node_name = parts[0]
+        part_name = parts[1].rstrip("*")
+        raw_state = parts[2].lower()
+        time_limit = _format_slurm_timelimit(parts[3])
+        gres_field = parts[4]
+        gres_used_field = parts[5]
+        cpus_field = parts[6]
+        mem_total_mib = _safe_int(parts[7])
+        mem_alloc_mib = _safe_int(parts[8])
+
+        gpu_model, gpus_total = _parse_slurm_gres_gpus(gres_field)
+        if gpus_total <= 0:
+            continue
+        _, gpus_used = _parse_slurm_gres_gpus(gres_used_field)
+
+        cpu_parts = cpus_field.split("/")
+        cpus_used = _safe_int(cpu_parts[0]) if len(cpu_parts) >= 4 else 0
+        cpus_total = _safe_int(cpu_parts[3]) if len(cpu_parts) >= 4 else 0
+
+        part_entry = (part_name, time_limit)
+        existing = nodes_by_name.get(node_name)
+        if existing is None:
+            nodes_by_name[node_name] = SlurmNodeGpuInfo(
+                node=node_name,
+                partitions=[part_entry],
+                state=raw_state,
+                gpu_model=gpu_model,
+                gpus_total=gpus_total,
+                gpus_used=gpus_used,
+                cpus_used=cpus_used,
+                cpus_total=cpus_total,
+                mem_alloc_mib=mem_alloc_mib,
+                mem_total_mib=mem_total_mib,
+            )
+        else:
+            if part_entry not in existing.partitions:
+                existing.partitions.append(part_entry)
+            existing.gpus_total = max(existing.gpus_total, gpus_total)
+            existing.gpus_used = max(existing.gpus_used, gpus_used)
+            existing.cpus_used = max(existing.cpus_used, cpus_used)
+            existing.cpus_total = max(existing.cpus_total, cpus_total)
+            existing.mem_alloc_mib = max(existing.mem_alloc_mib, mem_alloc_mib)
+            existing.mem_total_mib = max(existing.mem_total_mib, mem_total_mib)
+            # Keep the more restrictive state if partitions disagree.
+            cand = SlurmNodeGpuInfo(
+                node=node_name,
+                partitions=[],
+                state=raw_state,
+                gpu_model=gpu_model,
+                gpus_total=gpus_total,
+                gpus_used=gpus_used,
+                cpus_used=cpus_used,
+                cpus_total=cpus_total,
+                mem_alloc_mib=mem_alloc_mib,
+                mem_total_mib=mem_total_mib,
+            )
+            if existing.is_available() and not cand.is_available():
+                existing.state = raw_state
+
+    return [nodes_by_name[k] for k in sorted(nodes_by_name)]
+
+
+def parse_slurm_squeue_output(squeue_text: str) -> list[SlurmQueueJob]:
+    """Parses pipe-delimited Slurm ``squeue -h`` output into ``SlurmQueueJob`` entries.
+
+    Expected command format:
+        ``squeue -h -p "<partitions>" -o "%i|%P|%u|%j|%t|%M|%l|%D|%C|%b|%R"``
+
+    Args:
+        squeue_text: Raw stdout text from ``squeue``.
+
+    Returns:
+        list[SlurmQueueJob]: Parsed queue entries in reported order.
+    """
+    jobs: list[SlurmQueueJob] = []
+    for line in squeue_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split("|", 10)
+        if len(parts) < 11:
+            log.warning("Skipping unexpected squeue line (%d fields): %r", len(parts), stripped)
+            continue
+
+        job_id = parts[0].strip()
+        nodes = max(1, _safe_int(parts[7], default=1))
+        cpus = _safe_int(parts[8], default=0)
+        gpus_per_task = _parse_slurm_tres_gpus(parts[9], nodes=nodes)
+        array_tasks = _count_slurm_array_tasks(job_id)
+
+        jobs.append(
+            SlurmQueueJob(
+                job_id=job_id,
+                partition=parts[1].strip(),
+                user=parts[2].strip(),
+                name=parts[3].strip(),
+                state=parts[4].strip(),
+                elapsed=parts[5].strip(),
+                time_limit=parts[6].strip(),
+                nodes=nodes,
+                cpus=cpus,
+                gpus_per_task=gpus_per_task,
+                array_tasks=array_tasks,
+                total_gpus=gpus_per_task * array_tasks,
+                nodelist_or_reason=parts[10].strip(),
+            )
+        )
+    return jobs
+
+
+def format_slurm_status(
+    nodes: list[SlurmNodeGpuInfo],
+    jobs: list[SlurmQueueJob],
+    target_user: str = "",
+) -> str:
+    """Formats a readable Slurm GPU occupancy, partition, queue, and user-job summary.
+
+    Args:
+        nodes: Deduplicated GPU node snapshots from ``parse_slurm_sinfo_output``.
+        jobs: Cluster-wide queue entries from ``parse_slurm_squeue_output``.
+        target_user: Optional username whose jobs are shown in the final table.
+
+    Returns:
+        str: Multi-line formatted status report.
+    """
+    lines: list[str] = []
+
+    if not nodes:
+        lines.append("  (no Slurm GPU nodes reported)")
+    else:
+        part_strs = {
+            n.node: ", ".join(f"{p}({tl})" for p, tl in n.partitions) for n in nodes
+        }
+        part_col_w = max(10, max(len(s) for s in part_strs.values()))
+        lines.append(
+            f"  {'Node':<10}  {'Partitions':<{part_col_w}}  {'GPU':<7}  "
+            f"{'Used / Total':>12}  {'Free':>4}  {'CPUs (U/T)':>10}  {'RAM (GiB)':>11}  {'Status'}"
+        )
+        for n in nodes:
+            if not n.is_available():
+                status = f"UNAVAILABLE ({n.state})"
+            elif n.gpus_used == 0:
+                status = "FREE"
+            elif n.gpus_used < n.gpus_total:
+                status = "PARTIAL"
+            else:
+                status = "FULL"
+            used_tot = f"{n.gpus_used} / {n.gpus_total}"
+            cpus_col = f"{n.cpus_used}/{n.cpus_total}"
+            ram_col = f"{round(n.mem_alloc_mib / 1024)}/{round(n.mem_total_mib / 1024)}"
+            lines.append(
+                f"  {n.node:<10}  {part_strs[n.node]:<{part_col_w}}  {n.gpu_model:<7}  "
+                f"{used_tot:>12}  {n.gpus_free():>4}  {cpus_col:>10}  {ram_col:>11}  {status}"
+            )
+
+        # Partition summary (with dynamic overlap note for shared nodes).
+        part_order: list[str] = []
+        part_time: dict[str, str] = {}
+        part_nodes: dict[str, list[SlurmNodeGpuInfo]] = {}
+        node_part_sets: dict[str, set[str]] = {}
+        for n in nodes:
+            node_part_sets[n.node] = {p for p, _ in n.partitions}
+            for p, tl in n.partitions:
+                if p not in part_nodes:
+                    part_order.append(p)
+                    part_time[p] = tl
+                    part_nodes[p] = []
+                part_nodes[p].append(n)
+
+        lines.append("")
+        lines.append("Partition summary:")
+        label_strs = {p: f"{p} ({part_time[p]})" for p in part_order}
+        label_w = max(len(v) for v in label_strs.values())
+        for p in part_order:
+            p_nodes = part_nodes[p]
+            p_free = sum(n.gpus_free() for n in p_nodes)
+            p_total = sum(n.gpus_total for n in p_nodes)
+            p_used = sum(n.gpus_used for n in p_nodes)
+            models: list[str] = []
+            shared_with: set[str] = set()
+            for n in p_nodes:
+                if n.gpu_model not in models:
+                    models.append(n.gpu_model)
+                for other_p in node_part_sets[n.node]:
+                    if other_p != p:
+                        shared_with.add(other_p)
+            note = f"{', '.join(models)}"
+            if shared_with:
+                note += f"; shares nodes w/ {', '.join(sorted(shared_with))}"
+            lines.append(
+                f"  {label_strs[p]:<{label_w}} : {p_free:>2} / {p_total:>2} free  "
+                f"({p_used:>2} used | {note})"
+            )
+
+        uniq_free = sum(n.gpus_free() for n in nodes)
+        uniq_total = sum(n.gpus_total for n in nodes)
+        uniq_used = sum(n.gpus_used for n in nodes)
+        lines.append(
+            f"  {'Cluster total (unique nodes)':<{label_w}} : {uniq_free:>2} / {uniq_total:>2} free  ({uniq_used:>2} used)"
+        )
+
+    # Cluster-wide queue summary (all users).
+    running_jobs = [j for j in jobs if j.state in {"R", "CG"}]
+    waiting_jobs = [j for j in jobs if j.is_waiting_for_resources()]
+    blocked_jobs = [
+        j for j in jobs if j.state == "PD" and not j.is_waiting_for_resources()
+    ]
+
+    run_tasks = sum(j.array_tasks for j in running_jobs)
+    run_gpus = sum(j.total_gpus for j in running_jobs)
+    run_users = len({j.user for j in running_jobs})
+
+    lines.append("")
+    lines.append("Cluster GPU queue (all users):")
+    lines.append(
+        f"  Running: {run_tasks} job(s)/task(s), {run_gpus} GPU(s) ({run_users} user(s))"
+    )
+
+    if not waiting_jobs:
+        lines.append(
+            "  Waiting list (Resources/Priority): NONE (0 jobs / 0 GPUs queued ahead)"
+        )
+    else:
+        wait_tasks = sum(j.array_tasks for j in waiting_jobs)
+        wait_gpus = sum(j.total_gpus for j in waiting_jobs)
+        lines.append(
+            f"  Waiting list (Resources/Priority): {wait_tasks} task(s), {wait_gpus} GPU(s) queued"
+        )
+        grouped_wait: dict[tuple[str, str, str], list[int]] = {}
+        for j in waiting_jobs:
+            reason = j.nodelist_or_reason.strip().strip("()") or "Pending"
+            key = (j.partition, j.user, reason)
+            acc = grouped_wait.setdefault(key, [0, 0])
+            acc[0] += j.array_tasks
+            acc[1] += j.total_gpus
+        for (part, user, reason), (cnt, gpus) in sorted(
+            grouped_wait.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0])
+        )[:8]:
+            lines.append(
+                f"    - {part:<14} {user:<10} {gpus:>3} GPU(s) ({cnt} task(s)) [{reason}]"
+            )
+
+    if blocked_jobs:
+        blk_entries = len(blocked_jobs)
+        blk_tasks = sum(j.array_tasks for j in blocked_jobs)
+        blk_gpus = sum(j.total_gpus for j in blocked_jobs)
+        reasons = sorted(
+            {
+                j.nodelist_or_reason.strip().strip("()") or "Unknown"
+                for j in blocked_jobs
+            }
+        )
+        lines.append(
+            f"  Self-blocked/held (not competing): {blk_entries} entry(ies) / "
+            f"{blk_tasks} task(s) / {blk_gpus} task-GPU(s) [{', '.join(reasons)}]"
+        )
+
+    # Personal job table.
+    lines.append("")
+    user_label = target_user or "all"
+    user_jobs = [j for j in jobs if not target_user or j.user == target_user]
+    if not user_jobs:
+        lines.append(f"Your jobs ({user_label}): (no active or queued jobs)")
+    else:
+        lines.append(f"Your jobs ({user_label}):")
+        lines.append(
+            f"  {'JOBID':<14}  {'PARTITION':<12}  {'NAME':<24}  {'ST':<3}  "
+            f"{'GPUS':>4}  {'TIME':>10}  {'TIME_LIMIT':>10}  {'NODELIST(REASON)'}"
+        )
+        for j in user_jobs:
+            lines.append(
+                f"  {j.job_id:<14}  {j.partition[:12]:<12}  {j.name[:24]:<24}  {j.state:<3}  "
+                f"{j.total_gpus:>4}  {j.elapsed:>10}  {j.time_limit:>10}  {j.nodelist_or_reason}"
+            )
+
+    return "\n".join(lines)

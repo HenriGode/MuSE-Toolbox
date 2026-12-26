@@ -11,7 +11,11 @@ from muse_toolbox.utils.launch_utils import (
     RunSpec,
     assign_runs_to_gpus,
     collect_run_yaml_paths,
+    format_gpu_table,
+    format_slurm_status,
     parse_nvidia_smi_output,
+    parse_slurm_sinfo_output,
+    parse_slurm_squeue_output,
     resolve_run_specs,
 )
 
@@ -244,3 +248,76 @@ def test_prefer_fastest_and_manual_gpu_override() -> None:
     )
     forced = assign_runs_to_gpus([big], gpus, manual_gpu_ids=[0], ignore_vram=True)
     assert list(forced.keys()) == [0]
+
+
+def test_format_gpu_table_flags_sm61_and_non_native_bf16() -> None:
+    """Verify table labels sm_61 unsupported, sm_75 no native bf16, sm_86 free, and busy."""
+    gpus = [
+        GpuInfo(0, "u0", "NVIDIA GeForce GTX 1080 Ti", 11264, 5, 11259, 0, 6.1, []),
+        GpuInfo(1, "u1", "NVIDIA GeForce RTX 2080 Ti", 11264, 5, 11259, 0, 7.5, []),
+        GpuInfo(2, "u2", "NVIDIA RTX A5000", 24564, 14, 24100, 0, 8.6, []),
+        GpuInfo(3, "u3", "NVIDIA RTX A6000", 49140, 8200, 40940, 85, 8.6, [4242]),
+    ]
+    table = format_gpu_table(gpus, min_compute_cap=7.0)
+    lines = table.splitlines()
+    assert "UNSUPPORTED (sm_61)" in lines[1]
+    assert "FREE (no native bf16)" in lines[2]
+    assert lines[3].rstrip().endswith("  FREE")
+    assert "BUSY (pids=4242)" in lines[4]
+
+
+def test_slurm_status_parsing_deduplication_and_queue_classification() -> None:
+    """Verify Slurm node deduplication, drained GPU counting, and waiter vs. held classification."""
+    sinfo_text = "\n".join(
+        [
+            "cfdg001  all_gpu.p*  mixed    1-00:00:00  gpu:A100:8(S:0-1),tmpdir:880G  gpu:A100:6(IDX:0-3,6-7),tmpdir:0  32/96/0/128  1000000  262144",
+            "hfag001  hfag.p      idle     21-00:00:00 gpu:L40S:4,tmpdir:830G         gpu:L40S:0(IDX:N/A),tmpdir:0      0/48/0/48    770000   0",
+            "mpcg001  mpcg.p      mixed    7-00:00:00  gpu:H100:4(S:0-1)              gpu:H100:4(IDX:0-3),tmpdir:0      32/96/0/128  1500000  262144",
+            "mpcg001  all_gpu.p   mixed    1-00:00:00  gpu:H100:4(S:0-1)              gpu:H100:4(IDX:0-3),tmpdir:0      32/96/0/128  1500000  262144",
+            "mpcg002  mpcg.p      idle     7-00:00:00  gpu:H100:4                     gpu:H100:0(IDX:N/A),tmpdir:0      0/128/0/128  1500000  0",
+            "mpcg002  all_gpu.p   idle     1-00:00:00  gpu:H100:4                     gpu:H100:0(IDX:N/A),tmpdir:0      0/128/0/128  1500000  0",
+            "mpcg003  mpcg.p      drained  7-00:00:00  gpu:H100:4                     gpu:H100:0(IDX:N/A),tmpdir:0      0/128/0/128  1500000  0",
+        ]
+    )
+    nodes = parse_slurm_sinfo_output(sinfo_text)
+    assert [n.node for n in nodes] == ["cfdg001", "hfag001", "mpcg001", "mpcg002", "mpcg003"]
+    by_name = {n.node: n for n in nodes}
+    assert by_name["mpcg001"].partitions == [("mpcg.p", "7d"), ("all_gpu.p", "1d")]
+    assert by_name["mpcg002"].gpus_free() == 4
+    assert by_name["mpcg003"].is_available() is False
+    assert by_name["mpcg003"].gpus_free() == 0
+    # Unique totals: 8 + 4 + 4 + 4 + 4 = 24 total, 6 + 0 + 4 + 0 + 0 = 10 used,
+    # 2 + 4 + 0 + 4 + 0 (drained!) = 10 free.
+    assert sum(n.gpus_total for n in nodes) == 24
+    assert sum(n.gpus_used for n in nodes) == 10
+    assert sum(n.gpus_free() for n in nodes) == 10
+
+    squeue_text = "\n".join(
+        [
+            "100|all_gpu.p|alice|train_a|R|02:00:00|1-00:00:00|1|8|gres:gpu:2|cfdg001",
+            "101|hfag.p|rofo6708|j3_ctx15|R|00:15:00|72:00:00|1|12|gres:gpu:1|hfag001",
+            "102_[0-3]|all_gpu.p|bob|sweep|PD|0:00|1-00:00:00|1|8|gres:gpu:1|(Resources)",
+            "103|mpcg.p|carol|bigjob|PD|0:00|2-00:00:00|1|16|gres:gpu:2|(Priority)",
+            "104|all_gpu.p,mpcg.p|dave|chain|PD|0:00|1-00:00:00|1|8|gres:gpu:1|(Dependency)",
+            "105_[12-41%8]|mpcg.p|erin|arr|PD|0:00|16:00:00|1|8|gres:gpu:1|(JobArrayTaskLimit)",
+        ]
+    )
+    jobs = parse_slurm_squeue_output(squeue_text)
+    waiting = [j for j in jobs if j.is_waiting_for_resources()]
+    assert [j.job_id for j in waiting] == ["102_[0-3]", "103"]
+    assert sum(j.array_tasks for j in waiting) == 5
+    assert sum(j.total_gpus for j in waiting) == 6
+    blocked = [j for j in jobs if j.state == "PD" and not j.is_waiting_for_resources()]
+    assert [j.job_id for j in blocked] == ["104", "105_[12-41%8]"]
+    assert sum(j.array_tasks for j in blocked) == 31
+    assert sum(j.total_gpus for j in blocked) == 31
+
+    report = format_slurm_status(nodes, jobs, target_user="rofo6708")
+    assert "UNAVAILABLE (drained)" in report
+    assert "Cluster total (unique nodes)" in report
+    assert "10 / 24 free" in report
+    assert "shares nodes w/" in report
+    assert "Waiting list (Resources/Priority): 5 task(s), 6 GPU(s) queued" in report
+    assert "Self-blocked/held (not competing): 2 entry(ies) / 31 task(s) / 31 task-GPU(s)" in report
+    assert "Your jobs (rofo6708):" in report
+    assert "j3_ctx15" in report

@@ -15,7 +15,10 @@ from muse_toolbox.utils.launch_utils import (
     assign_runs_to_gpus,
     collect_run_yaml_paths,
     format_gpu_table,
+    format_slurm_status,
     parse_nvidia_smi_output,
+    parse_slurm_sinfo_output,
+    parse_slurm_squeue_output,
     resolve_run_specs,
 )
 
@@ -39,7 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["validate", "plan-gpus", "print-gpus"],
+        choices=["validate", "plan-gpus", "print-gpus", "print-slurm"],
         required=True,
         help="Execution mode.",
     )
@@ -80,6 +83,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--apps-csv",
         default=None,
         help="File path (or inline text) containing nvidia-smi --query-compute-apps CSV.",
+    )
+    parser.add_argument(
+        "--sinfo-file",
+        default=None,
+        help="File path (or inline text) containing Slurm sinfo output.",
+    )
+    parser.add_argument(
+        "--squeue-file",
+        default=None,
+        help="File path (or inline text) containing Slurm squeue output.",
+    )
+    parser.add_argument(
+        "--slurm-user",
+        default="",
+        help="Username to filter in the personal Slurm jobs section.",
     )
     parser.add_argument(
         "--gpus",
@@ -144,6 +162,16 @@ def main(argv: list[str] | None = None) -> int:
                 _read_text_arg(args.gpu_csv), _read_text_arg(args.apps_csv)
             )
             print(format_gpu_table(gpus, min_compute_cap=args.min_compute_cap))
+            return 0
+
+        if args.mode == "print-slurm":
+            nodes = parse_slurm_sinfo_output(_read_text_arg(args.sinfo_file))
+            jobs = parse_slurm_squeue_output(_read_text_arg(args.squeue_file))
+            print(
+                format_slurm_status(
+                    nodes=nodes, jobs=jobs, target_user=str(args.slurm_user)
+                )
+            )
             return 0
 
         if not args.inputs:

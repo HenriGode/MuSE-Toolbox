@@ -35,15 +35,44 @@ for target in "${TARGETS[@]}"; do
   echo "=============================================================================="
 
   if [[ "${MACHINE_MODE}" == "ssh_slurm" ]]; then
+    PARTITIONS="${ROSA_GPU_PARTITIONS:-hfag.p,mpcg.p,all_gpu.p,mpcg_smds.p}"
+    SLURM_USER="${ROSA_USER:-${USER:-}}"
+    SINFO_FMT="NodeList:24,Partition:24,StateLong:20,Time:16,Gres:64,GresUsed:80,CPUsState:28,Memory:16,AllocMem:16"
+    SQUEUE_FMT="%i|%P|%u|%j|%t|%M|%l|%D|%C|%b|%R"
+    SLURM_RAW="${TMP_DIR}/${target}_slurm_raw.txt"
+    SINFO_TXT="${TMP_DIR}/${target}_sinfo.txt"
+    SQUEUE_TXT="${TMP_DIR}/${target}_squeue.txt"
+
     if is_currently_on_machine "${MACHINE_NAME}"; then
-      sinfo -p hfag.p,all_gpu.p -o "%P %N %G %m %c %T"
-      echo ""
-      squeue -u "${ROSA_USER:-${USER}}" -o "%.12i %.10P %.26j %.8T %.10M %.10l %.16R"
+      {
+        sinfo -h -N -p "${PARTITIONS}" -O "${SINFO_FMT}"
+        echo "===MUSE_SQUEUE_SPLIT==="
+        squeue -h -p "${PARTITIONS}" -o "${SQUEUE_FMT}"
+      } > "${SLURM_RAW}" 2>&1 || {
+        echo "  WARN: Could not query Slurm on ${MACHINE_NAME}."
+        echo ""
+        continue
+      }
     else
-      ssh -o BatchMode=yes -o ConnectTimeout=6 "${MACHINE_SSH_HOST}" \
-        "sinfo -p hfag.p,all_gpu.p -o '%P %N %G %m %c %T' && echo '' && squeue -u '${ROSA_USER}' -o '%.12i %.10P %.26j %.8T %.10M %.10l %.16R'" 2>&1 \
-        || echo "  WARN: Could not query ${MACHINE_NAME} via SSH."
+      if ! ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=6 "${MACHINE_SSH_HOST}" \
+        "sinfo -h -N -p '${PARTITIONS}' -O '${SINFO_FMT}' && echo '===MUSE_SQUEUE_SPLIT===' && squeue -h -p '${PARTITIONS}' -o '${SQUEUE_FMT}'" \
+        > "${SLURM_RAW}" 2>&1; then
+        echo "  WARN: Could not query ${MACHINE_NAME} via SSH."
+        cat "${SLURM_RAW}" | sed 's/^/  /'
+        echo ""
+        continue
+      fi
     fi
+
+    awk '/^===MUSE_SQUEUE_SPLIT===$/{flag=1; next} !flag{print > "'"${SINFO_TXT}"'"} flag{print > "'"${SQUEUE_TXT}"'"}' "${SLURM_RAW}"
+    : >> "${SINFO_TXT}"
+    : >> "${SQUEUE_TXT}"
+
+    "${LOCAL_PYTHON_BIN}" "${REPO_ROOT}/scripts/resolve_launch_plan.py" \
+      --mode print-slurm \
+      --sinfo-file "${SINFO_TXT}" \
+      --squeue-file "${SQUEUE_TXT}" \
+      --slurm-user "${SLURM_USER}"
     echo ""
     continue
   fi
@@ -57,17 +86,17 @@ for target in "${TARGETS[@]}"; do
     CUDA_DEVICE_ORDER=PCI_BUS_ID nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits > "${APPS_CSV}"
     TMUX_OUT="$(tmux ls 2>/dev/null || echo '  (no active tmux sessions)')"
   else
-    if ! ssh -o BatchMode=yes -o ConnectTimeout=6 "${MACHINE_SSH_HOST}" \
+    if ! ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=6 "${MACHINE_SSH_HOST}" \
       "CUDA_DEVICE_ORDER=PCI_BUS_ID nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu,compute_cap --format=csv,noheader,nounits" \
       > "${GPU_CSV}" 2>/dev/null; then
       echo "  WARN: Could not reach ${MACHINE_NAME} (${MACHINE_SSH_HOST}) via SSH."
       echo ""
       continue
     fi
-    ssh -o BatchMode=yes -o ConnectTimeout=6 "${MACHINE_SSH_HOST}" \
+    ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=6 "${MACHINE_SSH_HOST}" \
       "CUDA_DEVICE_ORDER=PCI_BUS_ID nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits" \
       > "${APPS_CSV}" 2>/dev/null || true
-    TMUX_OUT="$(ssh -o BatchMode=yes -o ConnectTimeout=6 "${MACHINE_SSH_HOST}" "tmux ls 2>/dev/null || echo '  (no active tmux sessions)'" 2>/dev/null || true)"
+    TMUX_OUT="$(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=6 "${MACHINE_SSH_HOST}" "tmux ls 2>/dev/null || echo '  (no active tmux sessions)'" 2>/dev/null || true)"
   fi
 
   "${LOCAL_PYTHON_BIN}" "${REPO_ROOT}/scripts/resolve_launch_plan.py" \
