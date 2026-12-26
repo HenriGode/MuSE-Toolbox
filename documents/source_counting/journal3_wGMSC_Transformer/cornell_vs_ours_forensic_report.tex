@@ -1,0 +1,578 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=1.7cm,top=1.8cm,bottom=1.9cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs,tabularx,longtable,array,multirow,makecell}
+\usepackage[table]{xcolor}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{siunitx}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=NavyBlue,citecolor=NavyBlue,urlcolor=NavyBlue]{hyperref}
+\usepackage[nameinlink,noabbrev]{cleveref}
+
+\definecolor{NavyBlue}{RGB}{21,75,107}
+\definecolor{AccentBlue}{RGB}{43,131,186}
+\definecolor{SoftBlueBg}{RGB}{238,245,251}
+\definecolor{BadgeMathBg}{RGB}{224,238,249}
+\definecolor{BadgeMathFg}{RGB}{15,76,129}
+\definecolor{BadgeHarderBg}{RGB}{222,244,234}
+\definecolor{BadgeHarderFg}{RGB}{18,107,69}
+\definecolor{BadgeFairBg}{RGB}{230,238,252}
+\definecolor{BadgeFairFg}{RGB}{32,68,148}
+\definecolor{BadgeDomainBg}{RGB}{254,243,218}
+\definecolor{BadgeDomainFg}{RGB}{145,86,0}
+\definecolor{BadgeNeutralBg}{RGB}{238,238,240}
+\definecolor{BadgeNeutralFg}{RGB}{72,72,78}
+\definecolor{CalloutBorder}{RGB}{43,131,186}
+\definecolor{CalloutBg}{RGB}{244,249,253}
+
+\sisetup{detect-weight=true,detect-family=true}
+
+% Badge macros for Table 2
+\newcommand{\badge}[3]{%
+  \begingroup\setlength{\fboxsep}{2pt}%
+  \colorbox{#1}{\textcolor{#2}{\textsf{\textbf{\scriptsize #3}}}}%
+  \endgroup
+}
+\newcommand{\badgeMath}{\badge{BadgeMathBg}{BadgeMathFg}{Math Necessity / Bugfix}}
+\newcommand{\badgeHarder}{\badge{BadgeHarderBg}{BadgeHarderFg}{Harder for Ours}}
+\newcommand{\badgeFair}{\badge{BadgeFairBg}{BadgeFairFg}{Fair Improvement}}
+\newcommand{\badgeDomain}{\badge{BadgeDomainBg}{BadgeDomainFg}{Matched Label / Array Domain}}
+\newcommand{\badgeNeutral}{\badge{BadgeNeutralBg}{BadgeNeutralFg}{Neutral / Trade-Off}}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\footnotesize Forensic Comparison: Cornell et al.\ (2022) vs.\ MuSE-Toolbox Non-Causal Baselines}
+\rhead{\footnotesize AMI ($K_{\max}=4$, $T_{\mathrm{sub}}=10$)}
+\cfoot{\footnotesize\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
+
+\begin{document}
+
+% ==============================================================================
+% TITLE BLOCK
+% ==============================================================================
+\begin{center}
+  {\Large\bfseries\color{NavyBlue} Forensic Comparison of Cornell et al.\ (2022)\\[0.15em]
+  and MuSE-Toolbox Non-Causal Transformer Baselines on AMI\par}\vspace{0.55em}
+  {\normalsize Henri Gode \quad$\cdot$\quad Prepared for Supervisor Discussion (Prof.\ Simon Doclo) \quad$\cdot$\quad December 17, 2026}\\[0.35em]
+  {\footnotesize\color{black!70}
+  Evidence Scope: Stored test predictions (\texttt{test\_frame\_outputs.npz}) for \texttt{LogMel}, \texttt{Early (P=4)}, and \texttt{FiLM (P=4)},\\
+  raw AMI XML annotations, and verbatim inspection of Cornell's \texttt{OSDC} repository (including \texttt{osdc/models/transformer.py}).}
+\end{center}
+\vspace{0.3em}
+\hrule
+\vspace{0.7em}
+
+% ==============================================================================
+% SECTION 1: EXECUTIVE SUMMARY
+% ==============================================================================
+\section{Executive Summary}
+\label{sec:exec_summary}
+
+On held-out AMI evaluation recordings, our non-causal Cornell baseline reproductions (\texttt{LogMel} 1-ch, \texttt{Early Fusion} $P=4$, and \texttt{Late FiLM} $P=4$ in \texttt{journal3.tex} Table~V) substantially exceed the literature values published by Cornell et al.\ (2022) across every speaker-count class---most strikingly on $\mathrm{AP}_0$ (\SI{85.8}{\percent}--\SI{89.6}{\percent} vs.\ \SI{50.9}{\percent}--\SI{52.9}{\percent}), $\mathrm{AP}_3$ (\SI{38.2}{\percent}--\SI{47.0}{\percent} vs.\ \SI{11.2}{\percent}--\SI{12.7}{\percent}), $\mathrm{AP}_4$ (\SI{39.6}{\percent}--\SI{47.7}{\percent} vs.\ \SI{0.03}{\percent}), $\mathrm{mAP}$ (\SI{63.4}{\percent}--\SI{67.4}{\percent} vs.\ \SI{38.2}{\percent}--\SI{39.8}{\percent}), and $\mathrm{AP}_{\mathrm{OSD}}$ (\SI{78.5}{\percent}--\SI{80.8}{\percent} vs.\ \SI{57.8}{\percent}--\SI{60.4}{\percent}).
+
+Forensic inspection of Cornell's \texttt{OSDC} codebase (including the emailed \texttt{osdc/models/transformer.py}) and direct re-scoring of our \emph{identical} untouched checkpoints demonstrate that the discrepancy is \textbf{not} caused by any evaluation bug on our side. Instead, scoring-script distortions on frozen logits already explain a large fraction of the gap: under Cornell's verbatim \texttt{egs/AMI/local/\{infer.py,score\_ap.py\}} (\texttt{P8}: per-session macro-AP + raw logits), scoring alone shifts unchanged checkpoints by \textbf{\SIrange{10.83}{13.67}{pp} $\mathrm{mAP}$} and \textbf{\SIrange{6.18}{10.07}{pp} $\mathrm{AP}_{\mathrm{OSD}}$}; even if Cornell's unpublished 2022 AMI scripts included \texttt{softmax} (as in \texttt{egs/CHiME6/local/train.py:33}, corresponding to \texttt{P6}: 16-session macro-AP with \texttt{softmax}), scoring protocol differences (\texttt{P1}$\to$\texttt{P6}) still account empirically for \textbf{\SIrange{4.14}{4.62}{pp} $\mathrm{mAP}$}, \textbf{\SIrange{17.71}{21.55}{pp} $\mathrm{AP}_4$}, and \textbf{\SIrange{3.84}{5.90}{pp} $\mathrm{AP}_{\mathrm{OSD}}$} before accounting for Cornell's mathematically impossible $\mathrm{AP}_4 = \SI{0.03}{\percent}$ artifact (\textbf{$\approx$ \SIrange{4.4}{5.2}{pp}} additional 5-class $\mathrm{mAP}$ drag). Overall, four verified mechanisms govern the observed differences:
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Scoring-Script Distortions (\texttt{score\_ap.py} + \texttt{infer.py}):} Passing unnormalized raw logits instead of softmax posteriors into \texttt{average\_precision\_score}, averaging AP uniformly across 16 sessions instead of pooling frames (despite \SI{80.76}{\percent} of all $K=4$ frames sitting in three \texttt{EN2002} sessions and $0$ in \texttt{EN2002c}), and the mathematically impossible $\mathrm{AP}_4 = \SI{0.03}{\percent}$ artifact (strict AMI analytical lower bound is \SI{0.3799}{\percent}).
+  \item \textbf{Train/Test Ground-Truth Domain Mismatch:} Training and early stopping on phoneme-tight Kaldi \texttt{tri3} forced alignments (\texttt{collar\_ph=0, merge\_ph=0}) while scoring against turn-bridged manual \texttt{segments.xml} targets destroys $\mathrm{AP}_0$ (\SI{50.9}{\percent} on AMI vs.\ Cornell's own \SI{88.2}{\percent}--\SI{90.2}{\percent} on matched-FA CHiME-6) and loses \SI{82.61}{\percent} of manual $K=4$ and \SI{55.19}{\percent} of manual $K=3$ frames.
+  \item \textbf{Loss Calibration, Augmentation \& Array Purity:} Unweighted Cross-Entropy vs.\ $[1.0, 2.13, 6.89, 20.0, 115.0]$ weights, clean balanced $K\in\{2,3,4\}$ same-array augmentation vs.\ \texttt{online\_data.py}'s incomplete $[1,4]$ stub (\texttt{elif spkrs==3: pass}) with cross-device mixing and $4\times$ summed noise, and homogeneous 8-ch circular \texttt{AMI8} vs.\ full AMI (Idiap 4-ch and TNO 10-ch linear \texttt{Array2}).
+  \item \textbf{Architectural Normalization \& STFT Resolution (Code-Verified, Unablated):} Frame-wise \texttt{nn.LayerNorm} after 15-frame cat-pool vs.\ chunk-global Asteroid \texttt{gLN} before unfold, and compact \SI{25}{\milli\second} unpadded STFT ($F=199$) vs.\ \SI{50}{\milli\second} $1600$-pt FFT ($F=801$, $4.02\times$ larger spatial stem); additionally, our \texttt{Early (P=4)} $>$ \texttt{FiLM (P=4)} ranking inversion relative to Cornell (2022) is an unablated difference plausibly driven by omitting SpecAugment on our $79.40\text{ M}$-param \texttt{FiLM} projections and/or a pre-\texttt{FiLM} spatial bottleneck in Cornell's unpublished 2022 fusion code.
+\end{enumerate}
+
+\Cref{tab:exec_summary} summarizes the metric-by-metric progression when our own frozen models are re-scored verbatim through Cornell's pipeline. All tables and vector plots in this report are directly reproducible via \texttt{notebooks/\allowbreak results\_\-visualizations/\allowbreak investigate\_\-cornell\_\-vs\_\-ours.py} (with \texttt{fast\_\-binary\_\-ap} verified against \texttt{sklearn.metrics.\allowbreak average\_\-precision\_\-score} to $0.00 \times 10^0$ max error).
+
+\begin{table}[htbp]
+  \centering
+  \caption{Executive Metric-by-Metric Comparison Between Our Table~V Baselines, Our Exact Same Checkpoints Re-Scored Under Cornell's Protocol (\texttt{P6}: 16-Session Macro Softmax with $t_{-1}=4$; \texttt{P8}: Exact \texttt{score\_ap.py} with Raw Logits), and Cornell et al.\ (2022) Published Literature Values [\%].}
+  \label{tab:exec_summary}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabular}{@{}llcccccccc@{}}
+    \toprule
+    \textbf{System} & \textbf{Protocol} & $\mathbf{AP_0}$ & $\mathbf{AP_1}$ & $\mathbf{AP_2}$ & $\mathbf{AP_3}$ & $\mathbf{AP_4}$ & \textbf{mAP} & $\mathbf{AP_{VAD}}$ & $\mathbf{AP_{OSD}}$ \\
+    \midrule
+    \multirow{4}{*}{\textbf{LogMel (1-ch)}}
+      & Ours Table~V (\texttt{P1}: 192 trials, pooled softmax) & 89.61 & 94.88 & 54.51 & 38.18 & 39.64 & 63.37 & 99.56 & 78.70 \\
+      & Same model (\texttt{P6}: 16-sess macro, softmax, $t_{-1}\!=\!4$) & 90.64 & 95.25 & 51.44 & 34.49 & 21.93 & 58.75 & 99.58 & 72.79 \\
+      & Same model (\texttt{P8}: exact \texttt{score\_ap.py}, raw logits) & 88.96 & 90.98 & 29.66 & 33.06 & 20.04 & 52.54 & 99.42 & 68.63 \\
+      & \textit{Cornell (2022) 1-ch published (Tab.~6/10/11)} & \textit{50.90} & \textit{87.20} & \textit{41.80} & \textit{11.20} & \textit{0.03} & \textit{38.23} & \textit{98.50} & \textit{57.80} \\
+    \midrule
+    \multirow{4}{*}{\textbf{Early (P=4)}}
+      & Ours Table~V (\texttt{P1}: 24 arrays, pooled softmax) & 85.76 & 95.40 & 61.23 & 46.96 & 47.75 & 67.42 & 99.48 & 80.84 \\
+      & Same model (\texttt{P6}: 16-sess macro, softmax, $t_{-1}\!=\!4$) & 89.82 & 95.91 & 60.39 & 44.08 & 26.20 & 63.28 & 99.56 & 76.79 \\
+      & Same model (\texttt{P8}: exact \texttt{score\_ap.py}, raw logits) & 87.46 & 89.32 & 36.56 & 40.18 & 24.38 & 55.58 & 99.48 & 71.58 \\
+      & \textit{Cornell (2022) Early CSIPD $P\!=\!4$ (Tab.~10--11)} & -- & -- & -- & -- & -- & -- & \textit{98.70} & \textit{58.90} \\
+    \midrule
+    \multirow{4}{*}{\textbf{Late FiLM (P=4)}}
+      & Ours Table~V (\texttt{P1}: 24 arrays, pooled softmax) & 87.10 & 94.76 & 56.34 & 41.41 & 46.96 & 65.31 & 99.45 & 78.50 \\
+      & Same model (\texttt{P6}: 16-sess macro, softmax, $t_{-1}\!=\!4$) & 89.19 & 95.66 & 55.96 & 38.83 & 25.77 & 61.08 & 99.49 & 74.66 \\
+      & Same model (\texttt{P8}: exact \texttt{score\_ap.py}, raw logits) & 84.48 & 91.94 & 20.09 & 34.43 & 27.27 & 51.64 & 98.68 & 72.32 \\
+      & \textit{Cornell (2022) Late FiLM $P\!=\!4/2$ (Tab.~10--12)} & \textit{52.90} & \textit{88.40} & \textit{45.10} & \textit{12.70} & \textit{0.03} & \textit{39.83} & \textit{98.70} & \textit{60.40} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ==============================================================================
+% SECTION 2: COMPREHENSIVE 18-FACTOR IMPACT, DIFFICULTY & FAIRNESS TABLE
+% ==============================================================================
+\section{Factor-by-Factor Performance Impact, Task Difficulty, and Fairness Assessment}
+\label{sec:factor_matrix}
+
+To answer cleanly \emph{how much} each individual implementation or protocol difference shifts the scores and \emph{whether each choice makes the task easier, harder, or simply fixes a flaw}, \Cref{tab:master_18_factors} isolates all \textbf{18 verified differences} across five methodological blocks. Crucially, to distinguish exact measurements from code-verified but un-retrained mechanisms, every quantitative statement uses a strict \textbf{4-tier evidence taxonomy}:
+\begin{itemize}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
+  \item \textbf{\texttt{[Exact Empirical]}} (strictly \textbf{A1--A6} only): Computed directly by re-scoring our identical stored \texttt{test\_\-frame\_\-outputs.npz} predictions and AMI XML files without retraining or assumptions.
+  \item \textbf{\texttt{[Empirical Proxy / Lit.]}} (\textbf{B1, C1, C2, D1}): Exact figures from controlled proxy evaluations (\Cref{tab:t5_t6_labels,tab:t7_weights}, room slices in \Cref{tab:t4_rooms}) or Cornell's own published ablations/cross-corpus tables---retraining from scratch under Cornell's configuration was \textbf{not} executed.
+  \item \textbf{\texttt{[Unablated --- Code Verified]}} (\textbf{C3, D2, E1--E5}): Verified line-by-line in \texttt{OSDC} (\texttt{transformer.py}, \texttt{online\_\-data.py}, \texttt{train.py}) vs.\ \texttt{MuSE-Toolbox}, \textbf{not} isolated via retraining; no speculative \si{pp} ranges are reported.
+  \item \textbf{\texttt{[Unablated --- Hypothesis]}} (\textbf{D3}): Mechanistic hypothesis consistent with published vs.\ observed behavior; no SpecAugment run was ever trained.
+\end{itemize}
+
+\begingroup
+\scriptsize
+\sloppy
+\setlength{\tabcolsep}{3.2pt}
+\renewcommand{\arraystretch}{1.18}
+\begin{longtable}{@{}L{2.3cm}L{3.0cm}L{3.1cm}L{3.4cm}L{4.8cm}@{}}
+\caption{Complete 18-Factor Forensic Decomposition of Individual Differences Between Cornell et al.\ (2020/2022; \texttt{OSDC}) and Our MuSE-Toolbox Non-Causal Baselines, Quantifying Isolated Performance Effects ($\text{Ours} - \text{Cornell}$), Relative Task Difficulty, and Fairness / Keep Verdicts.}
+\label{tab:master_18_factors}\\
+\toprule
+\textbf{\# / Factor} & \textbf{Cornell et al.\ (\texttt{OSDC})} & \textbf{Our \texttt{MuSE-Toolbox}} & \textbf{Isolated Impact ($\text{Ours}-\text{Cornell}$)} & \textbf{Difficulty, Fairness \& Keep Verdict} \\
+\midrule
+\endfirsthead
+\multicolumn{5}{@{}l}{\textit{\tablename\ \thetable\ continued from previous page}}\\
+\toprule
+\textbf{\# / Factor} & \textbf{Cornell et al.\ (\texttt{OSDC})} & \textbf{Our \texttt{MuSE-Toolbox}} & \textbf{Isolated Impact ($\text{Ours}-\text{Cornell}$)} & \textbf{Difficulty, Fairness \& Keep Verdict} \\
+\midrule
+\endhead
+\midrule
+\multicolumn{5}{r@{}}{\textit{Continued on next page}}\\
+\endfoot
+\bottomrule
+\endlastfoot
+
+\multicolumn{5}{@{}l}{\cellcolor{SoftBlueBg}\textbf{Block A: Evaluation Metrics \& Scoring Script (\texttt{score\_ap.py} vs.\ \texttt{AveragePrecision})}} \\
+\midrule
+\textbf{A1. Softmax before AP} &
+\texttt{AMI/infer.py:45} saves raw logits; \texttt{score\_ap.py:49--51} scores raw $z_{k,t}$ and sums $z_2\!+\!z_3\!+\!z_4$ (\texttt{CHiME6/train.py:33} had \texttt{softmax}). &
+Applies \texttt{torch.softmax} (\path{average_precision.py:127}) before binary one-vs-rest AP and probability sums $\sum_{k\ge 2}\widehat{p}_{k,t}$. &
+\texttt{[Exact Empirical]} \textbf{+6.21 to +9.44\,pp mAP}, \textbf{+21.78 to +35.87\,pp $\mathrm{AP}_2$}, \textbf{+2.34 to +5.21\,pp $\mathrm{AP_{OSD}}$} (\texttt{P6}$-$\texttt{P8}). \textbf{0.00\,pp} on \texttt{argmax}/Acc/F1. &
+\badgeMath\newline Mathematically required by AP / Cornell Eq.~(4). Zero extra params or latency (note \texttt{CHiME6/train.py:33} included \texttt{softmax}). \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{A2. Corpus-pooled vs.\ 16-session macro-AP} &
+Computes AP per meeting and averages uniformly across 16 sessions (\texttt{score\_ap.py:89--100}). &
+Pools all evaluation frames into one global PR curve (\path{average_precision.py:164}). &
+\texttt{[Exact Empirical]} \textbf{+4.18 to +5.50\,pp mAP}, \textbf{+13.87 to +22.25\,pp $\mathrm{AP}_4$}, \textbf{+4.83 to +5.35\,pp $\mathrm{AP_{OSD}}$} (\texttt{P4}$-$\texttt{P5}). &
+\badgeFair\newline Macro-AP gives 0-frame \texttt{EN2002c} and 62-frame \texttt{IS1009a} equal weight to 8,896-frame \texttt{EN2002d}. Pooling weights frames equally. \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{A3. Valid $K\!=\!4$ AP vs.\ 0.03\% bug} &
+Sets \texttt{target\_vector[-1]=4} (\texttt{score\_ap.py:41}); \texttt{CHiME6} had \texttt{np.clip(t,0,2)}; reported \SI{0.03}{\percent} ($<\SI{0.3799}{\percent}$ bound). &
+Uses unaltered ground truth over all pooled frames; skips absent classes only if corpus count is 0. &
+\texttt{[Exact Empirical]} Removing $t_{-1}\!=\!4$ (\texttt{P5}$-$\texttt{P6}) adds \textbf{+1.52 to +1.79\,pp} macro $\mathrm{AP}_4$ (+0.30 to +0.36\,pp mAP); removing \SI{0.03}{\percent} vs.\ \texttt{P6} removes \textbf{$\approx$ +4.4 to +5.2\,pp mAP} drag. &
+\badgeMath\newline Published \SI{0.03}{\percent} is $12.7\times$ below AMI's analytical lower bound (\SI{0.3799}{\percent}); \texttt{clip+$t_{-1}\!=\!4$} yields \SI{0.003}{\percent}--\SI{0.008}{\percent}. \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{A4. Full-WAV length vs.\ \texttt{maxlen} trim} &
+Stops each session at last annotated speech sample \texttt{maxlen} (\texttt{score\_ap.py:21}), dropping \SI{9.8}{\minute} trailing silence. &
+Evaluates complete `.wav` STFT sequence including initial and trailing room silence. &
+\texttt{[Exact Empirical]} \textbf{+1.34 to +1.79\,pp $\mathrm{AP}_0$}, \textbf{+0.23 to +0.32\,pp mAP}, \textbf{$\le 0.13$\,pp} on $\mathrm{AP}_{1..4,\mathrm{OSD}}$ (\texttt{P2}/\texttt{P3}$-$\texttt{P4}). &
+\badgeNeutral\newline Online systems do not receive oracle end-of-meeting trims; extra tail silence slightly raises $K\!=\!0$ base rate. \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{A5. Per-array scoring vs.\ 2-array avg} &
+Averages predictions across Array~1 and Array~2 per meeting (\texttt{overlap.txt:1008}). &
+Scores all 24 \texttt{AMI8} arrays independently ($2\times$ weight on Edinburgh \texttt{EN}/\texttt{ES}). &
+\texttt{[Exact Empirical]} \textbf{$-$1.74\,pp net mAP} on \texttt{Early P=4} (67.42\% vs.\ 69.16\%) and \textbf{$-$1.84\,pp} on \texttt{FiLM} (\texttt{Array2} $-9.64$\,pp offsets $2\times$ \texttt{EN} boost). &
+\badgeHarder\newline Isolates standalone single-array performance (no 2-array ensembling bonus on \texttt{Array2}). \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{A6. All 8 mics vs.\ \texttt{Array1-01} (1-ch)} &
+Tests 1-ch models solely on \texttt{Array1-01} (16 trials; \texttt{infer.sh:8}). &
+Tests 1-ch \texttt{LogMel} exhaustively across all 8 capsules ($24\times 8 = 192$ trials, 39.7M frames). &
+\texttt{[Exact Empirical]} \textbf{$-$0.09\,pp mAP} (63.37\% vs.\ 63.46\%), \textbf{$-$1.64\,pp $\mathrm{AP}_0$}, +2.35\,pp $\mathrm{AP}_4$, +0.68\,pp $\mathrm{AP_{OSD}}$ (\texttt{P1}$-$\texttt{P2}). &
+\badgeHarder\newline Removes single-capsule location luck by scoring noisy \texttt{Array2} channels too. \textbf{Verdict: Keep.} \\
+
+\midrule
+\multicolumn{5}{@{}l}{\cellcolor{SoftBlueBg}\textbf{Block B: Ground-Truth Annotation Alignment}} \\
+\midrule
+\textbf{B1. Matched \texttt{segments.xml} vs.\ FA$\to$Manual} &
+Trained \& early-stopped on Kaldi \texttt{tri3} forced alignments (\texttt{collar\_ph=0, merge\_ph=0}), tested on manual \texttt{segments.xml} (\texttt{overlap.txt:548--550}). &
+Uses manual \texttt{segments.xml} (\path{Annotations_1.6.2_manual}) consistently across train, val, and test (\path{ami_label_parsers.py:176}). &
+\texttt{[Empirical Proxy / Lit.]} Not retrained on FA. Lit.: Cornell CHiME-6 FA/FA $\mathrm{AP}_0=88.2$--$90.2\%$ vs.\ AMI FA/man $50.9$--$52.9\%$. AMI word proxy (\Cref{tab:t5_t6_labels}): loses \SI{82.61}{\percent} $K\!=\!4$, drops our models \textbf{$-$7.93 to $-$11.21\,pp mAP} and \textbf{$-$28.45 to $-$41.12\,pp $\mathrm{AP}_4$}; phoneme-FA oracle capped at $55.34\%$ mAP ($14.63\%$ $\mathrm{AP}_4$). &
+\badgeDomain\newline Eliminates systematic false alarms from intra-turn breaths/pauses and \SI{82.61}{\percent} $K\!=\!4$ label attrition. Essential for valid counting supervision. \textbf{Verdict: Keep.} \\
+
+\midrule
+\multicolumn{5}{@{}l}{\cellcolor{SoftBlueBg}\textbf{Block C: Corpus Array Selection \& Microphone Pairs}} \\
+\midrule
+\textbf{C1. Homogeneous \texttt{AMI8} vs.\ full AMI} &
+Includes all rooms' \texttt{Array1+2}, mixing 8-ch circular, Idiap 4-ch circular, and TNO 10-ch \SI{90}{\centi\meter} linear (\texttt{overlap.txt:410,1008}). &
+Restricts baselines to \texttt{AMI8} (\texttt{only\_8ch\_circular: true}): 8-ch circular $r\!=\!10\text{ cm}$ across all rooms + Edin.\ \texttt{Array2}. &
+\texttt{[Empirical Proxy / Lit.]} Full heterogeneous retraining not run. On \texttt{Early P=4} (\Cref{tab:t4_rooms}), hardest room \texttt{TS3003 Array1} itself scores \SI{57.77}{\percent} mAP vs.\ \SI{74.78}{\percent} on \texttt{EN2002}; qualitatively avoids corrupted 4-ch/linear pair cues. &
+\badgeDomain\newline Fixed-pair \texttt{CSIPD} assumes homogeneous circular geometry; heterogeneous AMI belongs to geometry-agnostic \texttt{MuSE} models. \textbf{Verdict: Keep for baselines.} \\
+\midrule
+\textbf{C2. $P=4$ pairs vs.\ $P=2$ in Table~12} &
+Tables 10--11 use $P=4$ (\texttt{all} AMI); Table~12 (\texttt{AP\_0..4}) uses $P=2$ (\texttt{overlap.txt:1488}). &
+Uses fixed $P=4$ antipodal pairs (diameter \SI{20}{\centi\meter}) across all tables (\texttt{ipd.py:138}). &
+\texttt{[Empirical Proxy / Lit.]} No $P\!=\!2$ model trained by us. Cornell Tab.~11 reports \textbf{+0.8\,pp $\mathrm{AP_{OSD}}$} ($60.4\%$ at $P\!=\!4$ vs.\ $59.6\%$ at $P\!=\!2$ for CSIPD Late FiLM). &
+\badgeNeutral\newline Matches Cornell's own full-aperture \texttt{all=4} specification in Sec.~4.1 \& Tab.~10--11; already noted in Table~V footnote. \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{C3. Pure distant mics vs.\ +headset train} &
+2020 paper trained 1-ch models on all arrays \emph{plus headset and lapel mixes} (\texttt{cornell.txt:295}). &
+Trains exclusively on distant microphone arrays (zero close-talk headset/lapel leakage). &
+\texttt{[Unablated --- Code Verified]} Not isolated (no headset training run). Qualitatively slightly negative/stricter for us since close-talk mixes carry higher SNR. &
+\badgeHarder\newline Avoids close-talk domain leakage during training. \textbf{Verdict: Keep.} \\
+
+\midrule
+\multicolumn{5}{@{}l}{\cellcolor{SoftBlueBg}\textbf{Block D: Loss Weighting, Dynamic Augmentation \& Regularization}} \\
+\midrule
+\textbf{D1. Unweighted CE vs.}\\ \textbf{[1, 2.13, 6.89, 20, 115]} &
+\texttt{AMI/train.py:48} applies extreme inverse-frequency weights up to $115\times$ on $K\!=\!4$. &
+Standard unweighted Cross-Entropy (\texttt{loss\_config: CrossEntropy: null}), yielding Bayes-calibrated posteriors. &
+\texttt{[Empirical Proxy / Lit.]} Retraining with $115\times$ weights not run. Post-hoc logit shift (\Cref{tab:t7_weights}, $\alpha=0$ vs.\ $1$) favors unweighted CE by \textbf{+2.20 to +2.73\,pp mAP}, \textbf{+6.40 to +6.72\,pp $\mathrm{AP}_3$}, \textbf{+1.51 to +3.08\,pp Acc}, vs.\ \textbf{$-$6.26 to $-$9.65\,pp Bal.\,Acc}. &
+\badgeFair\newline Proper scoring rule optimal for PR-curve ranking (same training corpus). \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{D2. Clean $K\in\{2,3,4\}$ vs.\ \texttt{online\_data.py}} &
+\path{AMI/online_data.py:166-228} only samples $[1, 4]$ (\texttt{elif spkrs==3: pass}), mixes random devices, adds $-2.78$\,dB offset, $4\times$ noise, hard clips $[-1,1]$. &
+Balanced $K\in\{2,3,4\}$ ($0.33$ each), $+70\%$ additive epoch, preserves same-array phase geometry, zero-mean $\mathcal{N}(0,4^2)$ dB SIR, unclipped peak rescale. &
+\texttt{[Unablated --- Code Verified]} Not isolated (requires retraining). Expected positive impact on $\mathrm{AP}_{2..4,\mathrm{OSD}}$ by fixing missing $K\!=\!3$ sampling and preserving phase geometry/noise floor. &
+\badgeFair\newline Same AMI training splits and $+70\%$ budget, without implementation bugs. \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{D3. No SpecAugment vs.\ SpecAugment} &
+Applies SpecAugment to both spectral and spatial features (\texttt{overlap.txt:559}). &
+Omits SpecAugment to preserve transient coherence peaks for \texttt{wGMSC} (\texttt{journal3.tex:1241}). &
+\texttt{[Unablated --- Hypothesis]} SpecAugment \textbf{never trained}; \si{pp} effect unknown. In our no-SpecAugment runs, 15.21M \texttt{Early (P=4)} peaks at \textbf{epoch 49} (mAP $67.42\%$) vs.\ 79.40M \texttt{FiLM (P=4)} peaking at \textbf{epoch 16} ($65.31\%$, $-2.11$\,pp), inverting Cornell's Tab.~11 \texttt{FiLM > Early} ($60.4\%$ vs.\ $58.9\%$ $\mathrm{AP_{OSD}}$). &
+\badgeNeutral\newline Two unablated explanations: SpecAugment omission under-regularizes $2R\!=\!8$ wide FiLM maps ($23{,}880\!\to\!384$), and/or Cornell's unseen 2022 code bottlenecked spatial dims prior to \texttt{FiLM}. \textbf{Verdict: Keep.} \\
+
+\midrule
+\multicolumn{5}{@{}l}{\cellcolor{SoftBlueBg}\textbf{Block E: Architecture, Normalization, Features \& Model Selection}} \\
+\midrule
+\textbf{E1. Frame LN + \texttt{CatPoolNorm} vs.\ \texttt{gLN}} &
+\path{transformer.py:14,100,121}: Asteroid \texttt{gLN} across full $[C,T]$ window, \texttt{norm\_sc} \emph{before} unfold, \texttt{swish} FFN, no \texttt{out\_norm}. &
+Frame-wise \texttt{nn.LayerNorm} (\path{transformer_estimator.py:28,211}), \texttt{norm} \emph{after} unfold ($15D$), \texttt{ReLU}, final Pre-LN \texttt{out\_norm}. &
+\texttt{[Unablated --- Code Verified]} Not isolated (requires retraining). Eliminates global chunk speech-ratio leakage of \texttt{gLN} and normalizes all $150$\,ms lag bins jointly. &
+\badgeFair\newline Purely architectural improvement preserving strict temporal locality (and causal compatibility). \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{E2. \SI{25}{\milli\second} STFT vs.\ \SI{50}{\milli\second} 1600-pt FFT} &
+Extracts \texttt{CSIPD} on \SI{50}{\milli\second} window with $1600$-pt zero-padded FFT ($F\!=\!801$, \texttt{1602}/pair $\Rightarrow 96{,}120$ stem). &
+Unified \SI{25}{\milli\second} unpadded STFT ($F\!=\!199$, \texttt{398}/pair $\Rightarrow 23{,}880$ stem) shared across spectral and spatial paths. &
+\texttt{[Unablated --- Code Verified]} Not isolated (requires retraining). Verified \textbf{$4.02\times$ reduction} in concatenated spatial stem width ($23{,}880$ vs.\ $96{,}120$ dims) and finer \SI{25}{\milli\second} temporal resolution. &
+\badgeFair\newline Cleaner, lower-footprint unified transform across all proposed methods. \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{E3. Hann \texttt{MelScale} vs.\ \texttt{mfcc\_kaldi}} &
+\texttt{AMI/train.yml:17--24} runs \texttt{mfcc\_kaldi} (\texttt{num\_ceps=80}, \SI{40}{}--\SI{7600}{\hertz}, DCT + liftering!). &
+80-band \texttt{MelScale} (\SI{0}{}--\SI{8000}{\hertz}, \texttt{log\_offset=1e-6}) directly from power STFT (\texttt{log\_mel.py:52}). &
+\texttt{[Unablated --- Code Verified]} Not isolated (requires retraining). Direct log-mel energies preserve full \SI{0}{}--\SI{8000}{\hertz} filterbank structure without DCT/liftering. &
+\badgeFair\newline Standard PyTorch filterbank sharing a single STFT pass. \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{E4. Linear logit upsamp.\ vs.\ ZOH} &
+Stretches subsampled output by $S=10$ (\texttt{overlap.txt:561}); Hann \texttt{overlap\_add} (\texttt{oladd.py:45}). &
+Piecewise linear interpolation from $T_{\mathrm{sub}}=10$ anchors + uniform \texttt{overlap\_avg} (\path{transformer_estimator.py:340}). &
+\texttt{[Unablated --- Code Verified]} Not isolated (requires retraining; expected small AP effect while smoothing \SI{100}{\milli\second} step transitions). &
+\badgeFair\newline Zero learnable parameters, valid inside \SI{3.0}{\second} non-causal window (disabled in causal mode). \textbf{Verdict: Keep.} \\
+\midrule
+\textbf{E5. Stitched \texttt{val/loss} vs.\ random FA \texttt{val}} &
+Monitors random \SI{5}{\second} FA-chunk \texttt{val\_loss} (\texttt{train.py:190}); \texttt{Adam lr=1.5e-4, bs=8} (\texttt{train.yml:48}). &
+Monitors continuous stitched \texttt{segments.xml} \texttt{val/loss}; \texttt{RAdam lr=1e-4, wd=1e-4, bs=16}. &
+\texttt{[Unablated --- Code Verified]} Not isolated (requires retraining). Aligns early stopping and LR reduction directly to continuous stitched inference. &
+\badgeFair\newline Standard evaluation-consistent model selection. \textbf{Verdict: Keep.} \\
+\end{longtable}
+\endgroup
+
+% ==============================================================================
+% SECTION 3: DEEP CLARIFICATION ON SOFTMAX VS RAW LOGITS
+% ==============================================================================
+\section{Deep Clarification: Why Softmax Changes Average Precision Without Changing Accuracy}
+\label{sec:softmax_clarification}
+
+Adding a post-output \texttt{softmax} operation raises $\mathrm{AP}_2$ on \emph{identical} trained weights by \textbf{+\SI{21.78}{pp}} (\texttt{LogMel}), \textbf{+\SI{23.83}{pp}} (\texttt{Early P=4}), and \textbf{+\SI{35.87}{pp}} (\texttt{FiLM P=4}), and raises $\mathrm{mAP}$ by \textbf{+\SIrange{6.21}{9.44}{pp}} (\texttt{P6} vs.\ \texttt{P8} in \Cref{tab:exec_summary}). Because this effect is so large, it is essential to clarify three distinct stages of neural network training and evaluation:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=3pt,topsep=2pt]
+  \item \textbf{Training Loss Already Applies \texttt{LogSoftmax}:} During optimization, \texttt{nn.CrossEntropyLoss} internally applies $\log\mathrm{softmax}(\bm{z}_t)$ to the raw network logits $\bm{z}_t = [z_{0,t}, \dots, z_{4,t}]^{\top}$. Both Cornell's \texttt{train.py} and our \texttt{OSCmodule} therefore \emph{train identically} on normalized log-posteriors. The omission in Cornell's AMI evaluation occurs strictly \emph{after} training: \texttt{AMI/train.py:29} leaves \texttt{PlainModel} without \texttt{softmax}, \texttt{AMI/infer.py:45} writes raw logits to \texttt{.logits.npy}, and \texttt{AMI/score\_ap.py:49--51} passes raw logits straight to \texttt{average\_precision\_score} (whereas Cornell's own \texttt{egs/CHiME6/local/train.py:33} included \texttt{F.softmax} inside \texttt{PlainModel.forward}, confirming raw-logit scoring was an AMI code oversight!).
+  \item \textbf{Frame-Wise Hard Decisions (\texttt{argmax}) Are 100\% Invariant to \texttt{softmax}:} Because $\exp(\cdot)$ is strictly monotonically increasing and the denominator $\sum_{j=0}^{4} e^{z_{j,t}}$ is positive and constant \emph{within a single frame $t$}, $\arg\max_k p_{k,t} = \arg\max_k z_{k,t}$ holds identically at every frame. Hence \textbf{Accuracy, Balanced Accuracy, MAE, MSE, Confusion Matrices, and Event-F1 are 0.00\,pp unchanged} by \texttt{softmax}.
+  \item \textbf{Why Cross-Frame PR Curves (\texttt{AP}) Break Without \texttt{softmax}:} Average Precision sorts all $N \approx 3.2\times 10^6$ frames \emph{jointly across time $t$}. Two frames $t_1, t_2$ generally have totally different normalizing log-partition constants $Z_t = \log\sum_{j} e^{z_{j,t}}$:
+  \begin{center}
+    \small
+    \begin{tabular}{@{}lcccccc@{}}
+      \toprule
+      \textbf{Frame Example} & $\bm{z}_t = [z_0, z_1, z_2, z_3, z_4]$ & $\mathbf{z_{2,t}}$ & $\mathbf{p_{2,t}}$ & $\mathbf{z_2+z_3+z_4}$ & $\mathbf{p_{2}+p_{3}+p_{4}}$ \\
+      \midrule
+      Confident 1-spk ($t_1$) & $[-1.0,\ \mathbf{+6.0},\ +2.5,\ 0.0,\ -2.0]$ & \textbf{+2.5} & 2.9\% & \textbf{+0.5} & 3.1\% \\
+      Genuine 2-spk ($t_2$) & $[-3.0,\ 0.0,\ \mathbf{+2.0},\ -1.0,\ -4.0]$ & +2.0 & \textbf{84.0\%} & $-$3.0 & \textbf{88.3\%} \\
+      \bottomrule
+    \end{tabular}
+  \end{center}
+  Under raw logits, the confident single-speaker frame $t_1$ ranks \emph{above} the genuine two-speaker overlap frame $t_2$ for both $\mathrm{AP}_2$ ($2.5 > 2.0$) and $\mathrm{AP}_{\mathrm{OSD}}$ ($+0.5 > -3.0$)! Thus, keeping \texttt{softmax} before \texttt{AP} is \textbf{mathematically mandatory, completely fair, parameter-free, latency-free, and has zero drawbacks}.
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 4: TEST GROUND TRUTH & SCORING PIPELINE FORENSICS
+% ==============================================================================
+\section{Test-Set Ground-Truth Verification \& Scoring-Pipeline Forensics}
+\label{sec:scoring_forensics}
+
+\subsection{Exact Reproduction of Cornell Table 1 Class Statistics}
+Running Cornell's \texttt{get\_diarization\_from\_xml.py} and \texttt{get\_stats\_from\_diarization.py} logic verbatim on AMI \texttt{Annotations\_1.6.2\_manual/segments/*.segments.xml} reproduces Cornell et al.\ (2022) Table~1 digit-for-digit (\Cref{tab:t1_verify}), confirming that both groups evaluate on the identical 16 \texttt{eval} meetings and identical manual XML annotation files.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Verification of AMI Split Class Distributions [\%] Against Cornell et al.\ (2022) Table~1.}
+  \label{tab:t1_verify}
+  \scriptsize
+  \setlength{\tabcolsep}{5.5pt}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{Source / Split} & \textbf{Frames} & $\mathbf{K=0}$ & $\mathbf{K=1}$ & $\mathbf{K=2}$ & $\mathbf{K=3}$ & $\mathbf{K=4}$ \\
+    \midrule
+    Cornell \texttt{get\_stats\_from\_diarization.py} (\texttt{dev}, \texttt{segments.xml}) & 3,396,160 & 15.87 & 67.17 & 13.95 & 2.60 & 0.42 \\
+    \textbf{Cornell (2022) Table~1 published (\texttt{dev})} & -- & \textbf{15.87} & \textbf{67.17} & \textbf{13.95} & \textbf{2.59} & \textbf{0.42} \\
+    \midrule
+    Cornell \texttt{get\_stats\_from\_diarization.py} (\texttt{eval}, \texttt{segments.xml}) & 3,203,745 & 15.12 & 68.39 & 12.63 & 3.09 & 0.76 \\
+    \textbf{Cornell (2022) Table~1 published (\texttt{eval})} & -- & \textbf{15.12} & \textbf{68.39} & \textbf{12.63} & \textbf{3.09} & \textbf{0.76} \\
+    \midrule
+    Our full-WAV 16 eval sessions (\texttt{Array1}, \texttt{AMI8}) & 3,262,423 & 16.65 & 67.16 & 12.40 & 3.04 & 0.75 \\
+    Our pooled \texttt{AMI8} 24 array recordings (\texttt{EN}/\texttt{ES} $2\times$) & 4,968,740 & 15.37 & 66.38 & 13.80 & 3.53 & 0.92 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Scoring-Pipeline Waterfall Ablation (\texttt{P1}--\texttt{P8})}
+\Cref{fig:waterfall} and \Cref{tab:t3_waterfall} isolate every step between our Table~V (\texttt{P1}) and Cornell's \texttt{score\_ap.py} (\texttt{P8}) on our \emph{unchanged} predictions. Moving from 24-recording \texttt{AMI8} pooling (\texttt{P1}) to 16-session \texttt{Array1+Array2} averaging (\texttt{P3}) slightly \emph{improves} our spatial models (\texttt{Early P=4} mAP \SI{67.42}{\percent} $\to$ \SI{69.16}{\percent}), proving our independent single-array Table~V benchmark is actually \emph{harder} than 2-array averaging. Subsequently moving from \texttt{P3} to \texttt{P6} reduces \texttt{Early P=4} by \SI{5.88}{pp} \texttt{mAP} (\SI{-0.32}{pp} from \texttt{maxlen} trim, \SI{-5.21}{pp} from 16-session macro-AP, and \SI{-0.36}{pp} from $t_{-1}\!=\!4$) and \SI{20.47}{pp} $\mathrm{AP}_4$, and dropping \texttt{softmax} (\texttt{P6}$\to$\texttt{P8}) drops \texttt{mAP} by a further \SI{7.70}{pp} (\SI{-23.83}{pp} on $\mathrm{AP}_2$). Notice that \texttt{egs/CHiME6/local/train.py:33} applied \texttt{F.softmax} whereas \texttt{egs/AMI/local/train.py:29} did not; hence \texttt{P6} (\SI{58.75}{\percent}--\SI{63.28}{\percent} mAP) and \texttt{P8} (\SI{51.64}{\percent}--\SI{55.58}{\percent} mAP) bracket Cornell's 2022 scoring behavior depending on whether \texttt{softmax} was added in their unpublished 2022 multi-channel AMI code.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures_cornell_investigation/fig1_scoring_waterfall_ablation.pdf}
+  \caption{Scoring-pipeline waterfall ablation on \emph{identical} stored predictions (\texttt{Early P=4}): (a) step-by-step progression from our Table~V (\texttt{P1}) through 16-session macro softmax (\texttt{P6}) and verbatim \texttt{score\_ap.py} raw logits (\texttt{P8}) against Cornell et al.\ (2022) reference bars; (b) isolated $\Delta\mathrm{AP}$ shifts [pp] of 16-session 2-array averaging, per-session macro-averaging ($t_{-1}=4$), and omitted softmax.}
+  \label{fig:waterfall}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Complete 8-Protocol Scoring Waterfall on Identical Stored \texttt{test\_frame\_outputs.npz} Archives [\%].}
+  \label{tab:t3_waterfall}
+  \scriptsize
+  \setlength{\tabcolsep}{2.7pt}
+  \renewcommand{\arraystretch}{1.12}
+  \begin{tabular}{@{}llcccccccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Scoring Protocol Variant} & $\mathbf{AP_0}$ & $\mathbf{AP_1}$ & $\mathbf{AP_2}$ & $\mathbf{AP_3}$ & $\mathbf{AP_4}$ & \textbf{mAP} & $\mathbf{AP_{VAD}}$ & $\mathbf{AP_{OSD}}$ \\
+    \midrule
+    \multirow{9}{*}{\textbf{LogMel}}
+      & \texttt{P1}: Ours Table~V (192 trials, pooled softmax) & 89.61 & 94.88 & 54.51 & 38.18 & 39.64 & 63.37 & 99.56 & 78.70 \\
+      & \texttt{P2}: 16 sessions (\texttt{Array1\_ch0}), full WAV, pooled softmax & 91.26 & 95.52 & 54.45 & 38.78 & 37.29 & 63.46 & 99.57 & 78.02 \\
+      & \texttt{P3}: 16 sessions (8-ch \texttt{Array1} ens.), pooled softmax & 91.54 & 95.69 & 56.39 & 39.14 & 37.75 & 64.10 & 99.59 & 79.18 \\
+      & \texttt{P4}: 16 sessions (\texttt{Array1\_ch0}), Cornell \texttt{maxlen}, pooled softmax & 89.92 & 95.55 & 54.53 & 38.84 & 37.32 & 63.23 & 99.61 & 78.14 \\
+      & \texttt{P5}: Per-session macro (16 sess), softmax, skip \texttt{EN2002c} $K\!=\!4$ & 90.64 & 95.25 & 51.44 & 34.49 & 23.45 & 59.05 & 99.58 & 72.79 \\
+      & \texttt{P6}: Per-session macro (16 sess), softmax, $t_{-1}\!=\!4$ & 90.64 & 95.25 & 51.44 & 34.49 & 21.93 & 58.75 & 99.58 & 72.79 \\
+      & \texttt{P7}: Corpus-pooled 16 sessions, \textbf{raw logits} (no softmax) & 87.93 & 91.72 & 29.63 & 33.31 & 34.09 & 55.34 & 99.49 & 71.90 \\
+      & \texttt{P8}: \textbf{Exact \texttt{score\_ap.py}} (macro + raw logits + $t_{-1}\!=\!4$) & 88.96 & 90.98 & 29.66 & 33.06 & 20.04 & 52.54 & 99.42 & 68.63 \\
+      & \textit{LIT: Cornell (2022) 1-ch published (Tab.~6/10/11)} & \textit{50.90} & \textit{87.20} & \textit{41.80} & \textit{11.20} & \textit{0.03} & \textit{38.23} & \textit{98.50} & \textit{57.80} \\
+    \midrule
+    \multirow{9}{*}{\textbf{Early (P=4)}}
+      & \texttt{P1}: Ours Table~V (24 arrays, pooled softmax) & 85.76 & 95.40 & 61.23 & 46.96 & 47.75 & 67.42 & 99.48 & 80.84 \\
+      & \texttt{P2}: 16 sessions (\texttt{Array1} only), full WAV, pooled softmax & 89.91 & 96.33 & 64.45 & 49.82 & 49.03 & 69.91 & 99.53 & 81.96 \\
+      & \texttt{P3}: 16 sessions (2-array prob.\ avg), full WAV, pooled softmax & 90.25 & 96.16 & 63.45 & 49.27 & 46.67 & 69.16 & 99.53 & 81.55 \\
+      & \texttt{P4}: 16 sessions (2-array avg), Cornell \texttt{maxlen}, pooled softmax & 88.46 & 96.19 & 63.49 & 49.35 & 46.75 & 68.85 & 99.57 & 81.62 \\
+      & \texttt{P5}: Per-session macro (16 sess), softmax, skip \texttt{EN2002c} $K\!=\!4$ & 89.82 & 95.91 & 60.39 & 44.08 & 27.99 & 63.64 & 99.56 & 76.79 \\
+      & \texttt{P6}: Per-session macro (16 sess), softmax, $t_{-1}\!=\!4$ & 89.82 & 95.91 & 60.39 & 44.08 & 26.20 & 63.28 & 99.56 & 76.79 \\
+      & \texttt{P7}: Corpus-pooled 16 sessions, \textbf{raw logits} (no softmax) & 85.06 & 89.89 & 37.62 & 41.95 & 42.88 & 59.48 & 99.47 & 75.99 \\
+      & \texttt{P8}: \textbf{Exact \texttt{score\_ap.py}} (macro + raw logits + $t_{-1}\!=\!4$) & 87.46 & 89.32 & 36.56 & 40.18 & 24.38 & 55.58 & 99.48 & 71.58 \\
+      & \textit{LIT: Cornell (2022) Early CSIPD $P\!=\!4$ (Tab.~10--11)} & -- & -- & -- & -- & -- & -- & \textit{98.70} & \textit{58.90} \\
+    \midrule
+    \multirow{9}{*}{\textbf{FiLM (P=4)}}
+      & \texttt{P1}: Ours Table~V (24 arrays, pooled softmax) & 87.10 & 94.76 & 56.34 & 41.41 & 46.96 & 65.31 & 99.45 & 78.50 \\
+      & \texttt{P2}: 16 sessions (\texttt{Array1} only), full WAV, pooled softmax & 89.17 & 95.87 & 60.22 & 43.36 & 47.26 & 67.18 & 99.47 & 80.22 \\
+      & \texttt{P3}: 16 sessions (2-array prob.\ avg), full WAV, pooled softmax & 89.13 & 95.79 & 58.48 & 42.70 & 49.67 & 67.15 & 99.48 & 79.56 \\
+      & \texttt{P4}: 16 sessions (2-array avg), Cornell \texttt{maxlen}, pooled softmax & 87.63 & 95.85 & 58.56 & 42.82 & 49.77 & 66.93 & 99.54 & 79.68 \\
+      & \texttt{P5}: Per-session macro (16 sess), softmax, skip \texttt{EN2002c} $K\!=\!4$ & 89.19 & 95.66 & 55.96 & 38.83 & 27.53 & 61.43 & 99.49 & 74.66 \\
+      & \texttt{P6}: Per-session macro (16 sess), softmax, $t_{-1}\!=\!4$ & 89.19 & 95.66 & 55.96 & 38.83 & 25.77 & 61.08 & 99.49 & 74.66 \\
+      & \texttt{P7}: Corpus-pooled 16 sessions, \textbf{raw logits} (no softmax) & 81.74 & 92.64 & 19.34 & 37.55 & 45.66 & 55.39 & 98.53 & 77.79 \\
+      & \texttt{P8}: \textbf{Exact \texttt{score\_ap.py}} (macro + raw logits + $t_{-1}\!=\!4$) & 84.48 & 91.94 & 20.09 & 34.43 & 27.27 & 51.64 & 98.68 & 72.32 \\
+      & \textit{LIT: Cornell (2022) Late FiLM $P\!=\!4/2$ (Tab.~10--12)} & \textit{52.90} & \textit{88.40} & \textit{45.10} & \textit{12.70} & \textit{0.03} & \textit{39.83} & \textit{98.70} & \textit{60.40} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Mathematical Proof That \texorpdfstring{$\mathrm{AP}_4 = \SI{0.03}{\percent}$}{AP4 = 0.03\%} Violates the Analytical Lower Bound}
+For any binary test sequence of length $N$ containing $K_+ > 0$ positives, the strict mathematical lower bound on Average Precision occurs when all $K_+$ positives are ranked dead last (ranks $N - K_+ + 1, \dots, N$):
+\begin{equation}
+  \mathrm{AP}_{\min}(N, K_+) = \frac{1}{K_+} \sum_{j=1}^{K_+} \frac{j}{N - K_+ + j}.
+  \label{eq:ap_lower_bound}
+\end{equation}
+Evaluated across Cornell's exact Table~1 AMI evaluation sessions (\Cref{fig:k4_bounds} and \Cref{tab:t2_k4_bounds}), the macro lower bound is \textbf{\SI{0.3799}{\percent}} (\SI{0.3861}{\percent} pooled; random/constant baseline \SI{0.7523}{\percent}). Cornell's published \SI{0.03}{\percent} (Tables~6 and 12) lies \textbf{$12.7\times$ below the theoretical minimum}. Two exact \texttt{OSDC} mechanisms produce this: (i) transcribing raw $[0, 1]$ \texttt{APs.json} output without $\times 100$ scaling ($0.03 \equiv \SI{3.0}{\percent}$ on AMI, matching CHiME-6's $0.003 \equiv \SI{0.3}{\percent}$ near its $\approx\SI{0.26}{\percent}$ bound), or (ii) clipping $K < 4$ prior to \texttt{score\_ap.py:41}'s \texttt{target\_vector[-1] = 4} hack (\textit{cf.}\ \texttt{egs/CHiME6/local/score\_ap.py:36}), which leaves only $1$ trailing silence frame labeled $K=4$ and yields \SI{0.0031}{\percent}--\SI{0.0082}{\percent} on our own models.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures_cornell_investigation/fig2_per_meeting_k4_and_bounds.pdf}
+  \caption{Session-level $K=4$ distribution and $\mathrm{AP}_4$ bounds across the 16 AMI evaluation sessions: (a) \SI{80.76}{\percent} of all $K=4$ frames occur in \texttt{EN2002a/b/d} while \texttt{EN2002c} has $0$; (b) per-session $\mathrm{AP}_4$ of our softmax models vs.\ random baseline ($\pi_4$), strict anti-oracle lower bound (\SI{0.380}{\percent}), and Cornell's reported \SI{0.03}{\percent}.}
+  \label{fig:k4_bounds}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Per-Session $K=4$ Prevalence, Analytical Lower Bound \cref{eq:ap_lower_bound}, and Model $\mathrm{AP}_4$ Across the 16 AMI Evaluation Sessions [\%].}
+  \label{tab:t2_k4_bounds}
+  \scriptsize
+  \setlength{\tabcolsep}{3.6pt}
+  \begin{tabular}{@{}lrrrrrrrr@{}}
+    \toprule
+    \textbf{Session} & $N_{\mathrm{Cornell}}$ & $K_4^{\mathrm{real}}$ & \textbf{Share [\%]} & $\pi_4$ \textbf{[\%]} & $\mathrm{AP}_{4,\min}$ \textbf{[\%]} & \textbf{LogMel $\mathrm{AP}_4$} & \textbf{Early $\mathrm{AP}_4$} & \textbf{Early \texttt{clip+$t_{-1}\!=\!4$}} \\
+    \midrule
+    \texttt{EN2002a} & 214,270 & 7,371 & 29.89 & 3.441 & 1.7406 & 58.20 & 63.04 & 0.0014 \\
+    \texttt{EN2002b} & 178,684 & 3,646 & 14.79 & 2.041 & 1.0278 & 38.84 & 64.71 & 0.0057 \\
+    \texttt{EN2002c} & 288,981 &     0 &  0.00 & 0.000 & 0.0003 &  0.00 &  0.00 & 0.0007 \\
+    \texttt{EN2002d} & 220,822 & 8,896 & 36.08 & 4.029 & 2.0424 & 60.44 & 67.25 & 0.0007 \\
+    \texttt{ES2004a} & 104,920 &   407 &  1.65 & 0.389 & 0.1952 &  7.49 & 21.64 & 0.0015 \\
+    \texttt{ES2004b} & 234,221 &   224 &  0.91 & 0.096 & 0.0483 &  0.80 &  1.81 & 0.0004 \\
+    \texttt{ES2004c} & 233,182 &   269 &  1.09 & 0.116 & 0.0581 &  3.78 &  1.93 & 0.0022 \\
+    \texttt{ES2004d} & 222,228 &   729 &  2.96 & 0.328 & 0.1647 &  6.53 & 17.24 & 0.0018 \\
+    \texttt{IS1009a} &  80,577 &    62 &  0.25 & 0.078 & 0.0397 & 29.22 &  4.04 & 0.0152 \\
+    \texttt{IS1009b} & 202,724 &   496 &  2.01 & 0.245 & 0.1229 &  8.48 & 18.93 & 0.0041 \\
+    \texttt{IS1009c} & 178,932 &   175 &  0.71 & 0.098 & 0.0495 & 15.88 & 49.31 & 0.0055 \\
+    \texttt{IS1009d} & 192,609 &   842 &  3.41 & 0.438 & 0.2194 & 43.31 & 45.80 & 0.0035 \\
+    \texttt{TS3003a} & 147,647 &   372 &  1.51 & 0.253 & 0.1268 & 18.82 & 23.76 & 0.0157 \\
+    \texttt{TS3003b} & 216,678 &   219 &  0.89 & 0.102 & 0.0510 &  5.30 & 10.48 & 0.0007 \\
+    \texttt{TS3003c} & 228,067 &   312 &  1.27 & 0.137 & 0.0689 & 40.60 & 15.26 & 0.0035 \\
+    \texttt{TS3003d} & 259,188 &   637 &  2.58 & 0.246 & 0.1234 & 13.19 & 27.21 & 0.0011 \\
+    \midrule
+    \textbf{Macro Mean (16)} & \textbf{200,234} & \textbf{1,541} & \textbf{6.25} & \textbf{0.7523} & \textbf{0.3799} & \textbf{21.93} & \textbf{26.20} & \textbf{0.0040} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ==============================================================================
+% SECTION 5: LABEL DOMAIN MISMATCH
+% ==============================================================================
+\section{Train/Test Ground-Truth Mismatch (\texorpdfstring{\texttt{tri3}}{tri3} FA vs.\ \texorpdfstring{\texttt{segments.xml}}{segments.xml})}
+\label{sec:label_mismatch}
+
+Cornell trained and early-stopped on Kaldi \texttt{tri3} forced alignments (\texttt{collar\_ph=0, merge\_ph=0}) while scoring against manual \texttt{segments.xml}. Cross-corpus comparison inside Cornell et al.\ (2022) confirms the damage: on noisier \textbf{CHiME-6} (where both train and eval used FA labels), Cornell's $\mathrm{AP}_0$ reached \textbf{\SI{88.2}{\percent}--\SI{90.2}{\percent}} (Table~13), whereas on cleaner \textbf{AMI} (FA train $\to$ manual eval), $\mathrm{AP}_0$ collapsed to \textbf{\SI{50.9}{\percent}--\SI{52.9}{\percent}} (Tables~6 and 12).
+
+Quantifying this drift across the 16 AMI evaluation meetings using \texttt{AMIWordsXMLParser(bridge\_gaps\_s=0.0, include\_vocalsounds=False)} (\Cref{fig:label_mismatch}, \Cref{tab:t5_t6_labels}) shows that tightening from turns to word boundaries reduces $K=4$ prevalence $5.8\times$ (\SI{0.75}{\percent} $\to$ \SI{0.13}{\percent}, losing \SI{82.61}{\percent} of manual $K=4$ frames) and $K=3$ by \SI{55.19}{\percent}, while turning $94{,}751$ manual speech frames into $K=0$ silence. Scoring our own \texttt{segments.xml}-trained \texttt{Early (P=4)} model on tight \texttt{words.xml} drops $\mathrm{AP}_4$ from \textbf{\SI{49.03}{\percent} to \SI{7.91}{\percent}} (\SI{-41.12}{pp}) and $\mathrm{mAP}$ by \textbf{\SI{-11.21}{pp}}. Conversely, Cornell (2020) Table~8's failure with manual labels (\texttt{w/o FA-labels}: $\mathrm{AP_{OSD}}=\SI{33.0}{\percent}$) stemmed from pairing loose \texttt{segments.xml} targets with $115\times$ loss weights and \texttt{online\_data.py}'s noisy 4-chunk augmentation; with unweighted CE and clean same-array augmentation, manual-label training reaches $\mathrm{AP_{VAD}}=\SI{99.5}{\percent}$--\SI{99.6}{\percent} and $\mathrm{AP_{OSD}}=\SI{78.7}{\percent}$--\SI{80.8}{\percent}.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures_cornell_investigation/fig3_label_domain_mismatch.pdf}
+  \caption{Ground-truth domain mismatch between turn-level \texttt{segments.xml} and tight word-level \texttt{words.xml} ($b=0$) across AMI evaluation meetings: (a) row-normalized $P(K_{\mathrm{word}} \mid K_{\mathrm{seg}})$; (b) $\mathrm{AP}_{0\text{--}4}$ under matched evaluation, tight-word evaluation, and simulated phoneme-FA oracle ceilings; (c) \SI{20}{\second} excerpt on \texttt{EN2002a}.}
+  \label{fig:label_mismatch}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Class Distributions and AP Under \texttt{segments.xml} vs.\ Tight \texttt{words.xml} ($b=0$) and Phoneme-FA Proxy [\%].}
+  \label{tab:t5_t6_labels}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}lcccccccccc@{}}
+    \toprule
+    \textbf{Annotation / Evaluation Pair} & $K_0$ & $K_3$ & $K_4$ & $\mathbf{AP_0}$ & $\mathbf{AP_1}$ & $\mathbf{AP_2}$ & $\mathbf{AP_3}$ & $\mathbf{AP_4}$ & \textbf{mAP} & $\mathbf{AP_{OSD}}$ \\
+    \midrule
+    Target distribution: \texttt{segments.xml} (Manual GT) & 16.65 & 3.04 & 0.75 & -- & -- & -- & -- & -- & -- & -- \\
+    Oracle \texttt{words.xml} ($b\!=\!0$, 150\,ms soft) $\to$ \texttt{segments.xml} & 19.55 & 1.71 & 0.13 & 89.69 & 94.94 & 69.99 & 43.29 & 21.34 & 63.85 & 83.29 \\
+    Simulated discrete phoneme-FA proxy (80\,ms pauses) $\to$ \texttt{segments.xml} & 35.14 & 0.87 & 0.05 & 82.83 & 90.25 & 57.08 & 31.89 & 14.63 & 55.34 & 76.63 \\
+    \midrule
+    Our \texttt{LogMel} (\texttt{Array1\_ch0}) $\to$ matched \texttt{segments.xml} & -- & -- & -- & 91.26 & 95.52 & 54.45 & 38.78 & 37.29 & 63.46 & 78.02 \\
+    Our \texttt{LogMel} (\texttt{Array1\_ch0}) $\to$ tight \texttt{words.xml} ($b\!=\!0$) & -- & -- & -- & 91.13 & 96.15 & 52.88 & 28.66 & 8.84 & 55.53 & 69.32 \\
+    Our \texttt{Early (P=4)} (\texttt{Array1}) $\to$ matched \texttt{segments.xml} & -- & -- & -- & 89.91 & 96.33 & 64.45 & 49.82 & 49.03 & 69.91 & 81.96 \\
+    Our \texttt{Early (P=4)} (\texttt{Array1}) $\to$ tight \texttt{words.xml} ($b\!=\!0$) & -- & -- & -- & 90.31 & 96.78 & 62.67 & 35.82 & 7.91 & 58.70 & 75.86 \\
+    Our \texttt{FiLM (P=4)} (\texttt{Array1}) $\to$ matched \texttt{segments.xml} & -- & -- & -- & 89.17 & 95.87 & 60.22 & 43.36 & 47.26 & 67.18 & 80.22 \\
+    Our \texttt{FiLM (P=4)} (\texttt{Array1}) $\to$ tight \texttt{words.xml} ($b\!=\!0$) & -- & -- & -- & 89.55 & 96.13 & 57.80 & 31.17 & 7.10 & 56.35 & 73.78 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ==============================================================================
+% SECTION 6: ROOM HETEROGENEITY, LOSS WEIGHTS & ARCHITECTURAL DIFFS
+% ==============================================================================
+\section{Room Heterogeneity, Loss Calibration, and Architecture/Feature Audit}
+\label{sec:room_loss_arch}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures_cornell_investigation/fig4_room_and_factor_synthesis.pdf}
+  \caption{Site heterogeneity and total gap attribution on AMI: (a) room-by-room pooled $\mathrm{mAP}$ on \texttt{Array1} showing steep inter-room variance (\texttt{EN2002} vs.\ \texttt{ES2004}/\texttt{IS1009}/\texttt{TS3003}); (b) progressive \texttt{LogMel} attribution comparing Table~V, macro softmax, verbatim \texttt{score\_ap.py}, and Cornell's published 1-ch baseline.}
+  \label{fig:room_synthesis}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption{AMI Site Stratification and Edinburgh \texttt{Array1} vs.\ \texttt{Array2} vs.\ 2-Array Averaging (\texttt{Early P=4} / \texttt{FiLM P=4}, Pooled Softmax [\%]).}
+  \label{tab:t4_rooms}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}llccccccccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Room / Array Slice} & $K_0$ & $K_4$ & $\mathbf{AP_0}$ & $\mathbf{AP_1}$ & $\mathbf{AP_2}$ & $\mathbf{AP_3}$ & $\mathbf{AP_4}$ & \textbf{mAP} & $\mathbf{AP_{OSD}}$ \\
+    \midrule
+    \multirow{7}{*}{\textbf{Early (P=4)}}
+      & \texttt{EN2002} (Edin., 4-spk rich) & 11.20 & 2.17 & 85.08 & 95.59 & 72.75 & 57.16 & 63.32 & 74.78 & 90.76 \\
+      & \texttt{ES2004} (Edin., low $K\!=\!4$) & 14.92 & 0.20 & 88.78 & 95.75 & 59.98 & 40.00 & 12.20 & 59.34 & 74.01 \\
+      & \texttt{IS1009} (Idiap, \texttt{Array1} 8-ch) & 16.50 & 0.23 & 94.98 & 98.39 & 65.57 & 44.73 & 27.33 & 66.20 & 83.08 \\
+      & \texttt{TS3003} (TNO, \texttt{Array1} 8-ch) & 23.89 & 0.17 & 92.22 & 95.65 & 46.15 & 36.44 & 18.38 & 57.77 & 60.51 \\
+      \cmidrule(lr){2-11}
+      & Edinburgh \texttt{Array1} only (center) & -- & -- & 86.90 & 95.71 & 68.42 & 53.35 & 58.42 & 72.56 & 86.06 \\
+      & Edinburgh \texttt{Array2} only (table-end) & -- & -- & 75.67 & 93.16 & 56.10 & 43.72 & 45.94 & 62.92 & 79.24 \\
+      & Edinburgh 2-Array Prob.\ Average & -- & -- & 87.89 & 95.30 & 67.95 & 52.98 & 57.80 & 72.38 & 85.99 \\
+    \midrule
+    \multirow{4}{*}{\textbf{FiLM (P=4)}}
+      & Edinburgh \texttt{Array1} only (center) & -- & -- & 86.99 & 95.17 & 64.63 & 47.18 & 52.80 & 69.36 & 84.78 \\
+      & Edinburgh \texttt{Array2} only (table-end) & -- & -- & 81.16 & 92.17 & 50.00 & 38.54 & 46.70 & 61.71 & 75.96 \\
+      & Edinburgh 2-Array Prob.\ Average & -- & -- & 87.48 & 95.09 & 63.35 & 47.56 & 57.88 & 70.27 & 84.56 \\
+      & \texttt{TS3003} (TNO, \texttt{Array1} 8-ch) & 23.89 & 0.17 & 89.35 & 95.21 & 41.46 & 24.83 & 16.76 & 53.52 & 57.15 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\Cref{fig:room_synthesis} and \Cref{tab:t4_rooms,tab:t7_weights} highlight three additional structural findings:
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Array Geometry Mismatch in Full AMI:} Cornell (2022) Sec.~5.2 misstates the AMI array diameter as \SI{10}{\centi\meter} (actually $r=\SI{10}{\centi\meter}\Rightarrow\SI{20}{\centi\meter}$ diameter), and Idiap \texttt{Array2} (4-ch circular ceiling) and TNO \texttt{Array2} (10-ch \SI{90}{\centi\meter} linear) violate fixed circular antipodal pairs. Excluding these non-circular \texttt{Array2} recordings is necessary for homogeneous fixed-pair baselines, while independent evaluation of noisy table-end Edinburgh \texttt{Array2} (\SI{-9.6}{pp} below \texttt{Array1}) keeps our Table~V benchmark stringent.
+  \item \textbf{Class-Weight Gradient Distortion:} Applying Cornell's weights $[1, 2.13, 6.89, 20, 115]$ in \texttt{CrossEntropyLoss} imposes a $115\times$ gradient multiplier on sparse/augmented $K=4$ frames. Even via clean post-hoc Bayes logit adjustment ($\tilde{z}_{k,t} = z_{k,t} + \alpha \log w_k$, \Cref{tab:t7_weights}), full tilting ($\alpha=1.0$) degrades $\mathrm{AP}_3$ by \SI{6.46}{pp} and overall accuracy by \SI{1.51}{pp} on \texttt{Early (P=4)} despite boosting rare-class recall; during training, stochastic gradient spikes induce overfitting and degrade posterior calibration.
+  \item \textbf{Emailed \texttt{osdc/models/transformer.py} vs.\ \texttt{transformer\_estimator.py}:} Cornell's actual code uses Asteroid global \texttt{gLN} across all $[C,T]$ frames of the \SI{3}{\second}/\SI{5}{\second} chunk (making silence normalization dependent on chunk speech ratio), normalizes \emph{before} 15-frame \texttt{unfold}, omits a final Pre-LN \texttt{out\_norm}, uses \texttt{swish} FFN, and extracts \texttt{CSIPD} on a $1600$-pt FFT ($96{,}120$ concatenated dims at $P=4$ vs.\ our $23{,}880$ at \SI{25}{\milli\second} unpadded STFT). Conversely, across our two \textbf{no-SpecAugment} runs, $79.40\,\mathrm{M}$-parameter \texttt{FiLM (P=4)} peaks early at \textbf{epoch 16} (\texttt{val/loss=0.4505}, \texttt{mAP=65.31\%}) whereas $15.21\,\mathrm{M}$-parameter \texttt{Early (P=4)} trains smoothly through \textbf{epoch 49} (\texttt{0.4226}, \texttt{67.42\%}). Because no SpecAugment run was trained here, this inversion vs.\ Cornell (2022) Tab.~11 (\texttt{FiLM > Early}) reflects an unablated difference: either SpecAugment omission under-regularizes our $2R\!=\!8$ wide \texttt{FiLM} projections ($23{,}880\!\to\!384$), and/or Cornell's unpublished 2022 \texttt{FiLM} code bottlenecked spatial features before modulation.
+\end{itemize}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Post-Hoc Logit Class-Weight Prior Shift Sensitivity ($z_{k,t} + \alpha \log w_k$, $w=[1.0, 2.13, 6.89, 20.0, 115.0]$) [\%].}
+  \label{tab:t7_weights}
+  \scriptsize
+  \setlength{\tabcolsep}{4.2pt}
+  \begin{tabular}{@{}lcccccccccc@{}}
+    \toprule
+    \textbf{Model} & $\alpha$ & \textbf{Pooled mAP} & $\mathbf{AP_3}$ & $\mathbf{AP_4}$ & $\mathbf{AP_{OSD}}$ & \textbf{Acc} & \textbf{Bal.\,Acc} & $\mathrm{Rec}_0$ & $\mathrm{Rec}_3$ & $\mathrm{Rec}_4$ \\
+    \midrule
+    \multirow{2}{*}{\textbf{LogMel}}
+      & 0.0 (Ours) & 63.46 & 38.78 & 37.29 & 78.02 & 82.60 & 54.87 & 87.42 & 27.19 & 24.07 \\
+      & 1.0 (Cornell $w$) & 60.96 & 32.05 & 37.14 & 77.98 & 80.69 & 64.52 & 80.61 & 23.13 & 75.16 \\
+    \midrule
+    \multirow{2}{*}{\textbf{Early (P=4)}}
+      & 0.0 (Ours) & 69.91 & 49.82 & 49.03 & 81.96 & 82.70 & 60.38 & 89.09 & 35.28 & 36.08 \\
+      & 1.0 (Cornell $w$) & 67.71 & 43.36 & 49.30 & 82.24 & 81.19 & 69.40 & 81.21 & 39.24 & 78.40 \\
+    \midrule
+    \multirow{2}{*}{\textbf{FiLM (P=4)}}
+      & 0.0 (Ours) & 67.18 & 43.36 & 47.26 & 80.22 & 82.42 & 60.20 & 84.15 & 37.88 & 36.05 \\
+      & 1.0 (Cornell $w$) & 64.45 & 36.96 & 46.54 & 80.21 & 79.35 & 66.46 & 75.46 & 38.92 & 71.64 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ==============================================================================
+% SECTION 7: SUPERVISOR TAKEAWAY CHECKLIST
+% ==============================================================================
+\section{Takeaway Checklist for Supervisor Discussion}
+\label{sec:takeaway}
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Scoring Protocol Already Accounts for \SIrange{4.14}{13.67}{pp} mAP + the \SI{0.03}{\percent} Artifact:} Re-scoring our identical checkpoints under verbatim \texttt{egs/AMI/local/score\_ap.py} (\texttt{P8}: macro-AP + raw logits) drops \texttt{mAP} from \SI{63.37}{\percent}--\SI{67.42}{\percent} to \SI{51.64}{\percent}--\SI{55.58}{\percent} (or \SI{58.75}{\percent}--\SI{63.28}{\percent} under \texttt{P6} if Cornell's 2022 AMI pipeline included \texttt{softmax}), and Cornell's \SI{0.03}{\percent} $\mathrm{AP}_4$ is strictly impossible under multi-frame evaluation ($\mathrm{AP}_{4,\min}=\SI{0.3799}{\percent}$).
+  \item \textbf{Keep Softmax, Frame-Wise LayerNorm, Unweighted CE, Clean Augmentation \& Pooled AP:} None of these alter the underlying AMI task difficulty; \texttt{softmax} and unweighted CE fix scoring/calibration issues verified by closed-form or post-hoc analysis, while frame-wise LN, \SI{25}{\milli\second} STFT, clean $K\in\{2,3,4\}$ augmentation, and stitched \texttt{val/loss} are code-verified engineering choices not individually ablated by retraining.
+  \item \textbf{Where Our Setup Is Scientifically Cleaner (Not Cheating):} Consistent manual \texttt{segments.xml} targets (eliminating FA$\to$manual intra-turn false-alarm bias) and homogeneous \texttt{AMI8} circular arrays (required for fixed-pair \texttt{CSIPD} baselines; heterogeneous \texttt{AMI} is preserved for proposed geometry-agnostic/informed architectures).
+  \item \textbf{Where Our Protocol Is Explicitly Stricter:} Standalone per-array scoring of noisy \texttt{Array2} (\SI{-9.64}{pp} vs.\ \texttt{Array1} on \texttt{Early P=4}, without 2-array ensembling), 192-capsule exhaustive 1-ch evaluation, and pure far-field training without close-talk headset leakage.
+\end{enumerate}
+
+\end{document}

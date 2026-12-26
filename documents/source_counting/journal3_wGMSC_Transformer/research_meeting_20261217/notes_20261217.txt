@@ -1,0 +1,9 @@
+bei causalen system mal Nctx = 15 ausprobieren und T_sub = 5 vielleicht mal 
+
+causal hat größer complexity , das sollte nicht so sein. subsamling und context andpassen sodass es ähnlich zu non causal ist 
+
+event detection metricen is komplett raus.
+
+
+post processing nur nehmen wenn classification F1 besser wird daruch.
+
