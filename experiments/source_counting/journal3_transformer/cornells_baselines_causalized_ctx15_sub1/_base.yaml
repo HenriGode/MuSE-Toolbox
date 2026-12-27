@@ -1,0 +1,36 @@
+# @package _global_
+defaults:
+  - override /dataset: ami
+  - override /transform: default
+  - override /trainer: default
+  - override /logger: wandb
+
+experiment_name: J3_cornell_ami_baselines
+
+logger:
+  project: J3_cornell_ami_baselines
+
+# Complexity-matched strictly causal windowing protocol (N_ctx=15, T_sub=5):
+# 7.0 s chunks with 2.0 s causal burn-in overlap (5.0 s hop; both 200 and 500
+# frames are exact multiples of T_sub=5).
+dataset:
+  only_8ch_circular: true
+  batch_size: 16
+  chunk_length_s: 7.0
+  min_context_s: 2.0
+  eval_chunk_length_s: 7.0
+  eval_min_context_s: 2.0
+
+trainer:
+  max_epochs: 100
+  precision: "bf16-mixed"
+
+model:
+  source_count_estimator:
+    past_context_frames: 14
+    future_context_frames: 0
+    subsample: 1
+
+resources:
+  min_vram_gb: 8
+  min_ram_gb: 48
