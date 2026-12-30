@@ -10,9 +10,8 @@ experiment_name: J3_cornell_ami_baselines
 logger:
   project: J3_cornell_ami_baselines
 
-# Complexity-matched strictly causal windowing protocol (N_ctx=15, T_sub=5):
-# 7.0 s chunks with 2.0 s causal burn-in overlap (5.0 s hop; both 200 and 500
-# frames are exact multiples of T_sub=5).
+# Complexity-matched strictly causal windowing protocol (N_ctx=15, T_sub=1):
+# 7.0 s chunks with 2.0 s causal burn-in overlap (5.0 s hop, 700 un-subsampled frames).
 dataset:
   only_8ch_circular: true
   batch_size: 16
@@ -32,5 +31,5 @@ model:
     subsample: 1
 
 resources:
-  min_vram_gb: 8
+  min_vram_gb: 10
   min_ram_gb: 48

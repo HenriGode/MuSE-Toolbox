@@ -11,4 +11,4 @@ model:
     mode: all
 
 resources:
-  min_vram_gb: 22
+  min_vram_gb: 72

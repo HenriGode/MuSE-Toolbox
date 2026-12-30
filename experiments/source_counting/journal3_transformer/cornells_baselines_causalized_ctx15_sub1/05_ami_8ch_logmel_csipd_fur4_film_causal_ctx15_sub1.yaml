@@ -12,4 +12,4 @@ model:
     num_pairs: 4
 
 resources:
-  min_vram_gb: 8
+  min_vram_gb: 14

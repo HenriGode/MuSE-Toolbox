@@ -43,6 +43,7 @@ Options:
   --tmux-session <name>     Custom tmux session name.
   --no-tmux                 Run directly in foreground instead of detached tmux.
   --partition <name>        [rosa] Slurm partition(s), e.g. all_gpu.p or hfag.p.
+  --exclude <nodelist>      [rosa] Slurm nodes to exclude (default: ROSA_EXCLUDE_NODES; 'none' to clear).
   --time <HH:MM:SS>          [rosa] Slurm wall-time limit override.
   --cpus <int>              [rosa] CPUs per array task override.
   --mem <size>              [rosa] Memory per array task override (e.g. 64G).
@@ -66,6 +67,7 @@ WANDB_POLICY="auto"
 TMUX_SESSION=""
 USE_TMUX="true"
 PARTITION=""
+EXCLUDE_NODES=""
 TIME_LIMIT=""
 CPUS=""
 MEM=""
@@ -87,6 +89,7 @@ while [[ $# -gt 0 ]]; do
     --tmux-session) TMUX_SESSION="$2"; shift 2 ;;
     --no-tmux) USE_TMUX="false"; shift ;;
     --partition) PARTITION="$2"; shift 2 ;;
+    --exclude) EXCLUDE_NODES="$2"; shift 2 ;;
     --time) TIME_LIMIT="$2"; shift 2 ;;
     --cpus) CPUS="$2"; shift 2 ;;
     --mem) MEM="$2"; shift 2 ;;
@@ -120,6 +123,11 @@ RAW_INPUTS=("${POSITIONAL[@]:1}")
 load_machine_config "${TARGET_MACHINE}"
 NUM_WORKERS="${NUM_WORKERS:-${MACHINE_DEFAULT_WORKERS}}"
 PARTITION="${PARTITION:-${ROSA_DEFAULT_PARTITION:-all_gpu.p}}"
+if [[ -z "${EXCLUDE_NODES}" ]]; then
+  EXCLUDE_NODES="${ROSA_EXCLUDE_NODES:-}"
+elif [[ "${EXCLUDE_NODES}" == "none" ]]; then
+  EXCLUDE_NODES=""
+fi
 
 LOCAL_PYTHON_BIN="$(resolve_python_bin "${MACHINE_PYTHON_HINT}" "${MACHINE_CONDA_ENV}" || true)"
 if [[ -z "${LOCAL_PYTHON_BIN}" ]]; then
@@ -196,6 +204,11 @@ forward_args_array() {
   [[ -n "${TMUX_SESSION}" ]] && _out_ref+=(--tmux-session "${TMUX_SESSION}")
   [[ "${USE_TMUX}" == "false" ]] && _out_ref+=(--no-tmux)
   [[ -n "${PARTITION}" ]] && _out_ref+=(--partition "${PARTITION}")
+  if [[ -n "${EXCLUDE_NODES}" ]]; then
+    _out_ref+=(--exclude "${EXCLUDE_NODES}")
+  else
+    _out_ref+=(--exclude "none")
+  fi
   [[ -n "${TIME_LIMIT}" ]] && _out_ref+=(--time "${TIME_LIMIT}")
   [[ -n "${CPUS}" ]] && _out_ref+=(--cpus "${CPUS}")
   [[ -n "${MEM}" ]] && _out_ref+=(--mem "${MEM}")
@@ -272,6 +285,7 @@ PY
   if [[ "${MACHINE_MODE}" == "ssh_slurm" && "${DRY_RUN}" == "true" ]]; then
     VALIDATED_JSON="${VALIDATED_JSON}" \
     PARTITION="${PARTITION}" \
+    EXCLUDE_NODES="${EXCLUDE_NODES}" \
     SMOKE="${SMOKE}" \
     TIME_LIMIT="${TIME_LIMIT}" \
     CPUS="${CPUS}" \
@@ -308,7 +322,9 @@ if os.environ["ARRAY_PARALLELISM"]:
     array_spec += f"%{os.environ['ARRAY_PARALLELISM']}"
 
 print("=== DRY RUN (Remote Slurm Plan: rosa) ===")
-print(f"Partition: {partition} | Time: {time_limit} | CPUs: {cpus} | Mem: {mem} | Gres: {os.environ['GRES']} | Array: {array_spec}")
+exclude_nodes = os.environ.get("EXCLUDE_NODES", "")
+exclude_suffix = f" | Exclude: {exclude_nodes}" if exclude_nodes else ""
+print(f"Partition: {partition}{exclude_suffix} | Time: {time_limit} | CPUs: {cpus} | Mem: {mem} | Gres: {os.environ['GRES']} | Array: {array_spec}")
 if "hfag.p" in partition and "all_gpu.p" not in partition and max_vram > 48:
     print(f"WARNING: Max required VRAM ({max_vram:g} GiB) exceeds L40S 48 GiB on hfag.p; consider all_gpu.p.")
 print(f"Tasks ({len(runs)}):")
@@ -434,8 +450,11 @@ PY
     --output="${SLURM_LOG_DIR}/slurm-%A_%a.out"
     --error="${SLURM_LOG_DIR}/slurm-%A_%a.err"
     --export="${EXPORT_VARS}"
-    "${MACHINE_REPO_DIR}/scripts/hpc/rosa_job_array.sbatch"
   )
+  if [[ -n "${EXCLUDE_NODES}" ]]; then
+    SBATCH_ARGS+=(--exclude="${EXCLUDE_NODES}")
+  fi
+  SBATCH_ARGS+=("${MACHINE_REPO_DIR}/scripts/hpc/rosa_job_array.sbatch")
 
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "=== DRY RUN (Slurm on $(hostname)) ==="
@@ -446,6 +465,7 @@ PY
 
   JOB_ID="$(sbatch --parsable "${SBATCH_ARGS[@]}")"
   echo "Submitted Slurm job array ${JOB_ID} (${ARRAY_SPEC}) on partition '${PARTITION}'."
+  [[ -n "${EXCLUDE_NODES}" ]] && echo "  Exclude:  ${EXCLUDE_NODES}"
   echo "  Manifest: ${MANIFEST_FILE}"
   echo "  Logs:     ${SLURM_LOG_DIR}/slurm-${JOB_ID}_*.out"
   echo "  Monitor:  squeue -u ${USER}"

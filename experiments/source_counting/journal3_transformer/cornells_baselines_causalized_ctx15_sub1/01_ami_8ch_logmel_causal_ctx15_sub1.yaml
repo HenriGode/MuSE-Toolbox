@@ -8,4 +8,4 @@ model:
     causal: true
 
 resources:
-  min_vram_gb: 4
+  min_vram_gb: 6
