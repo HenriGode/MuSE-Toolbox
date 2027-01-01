@@ -131,11 +131,13 @@ class ComplexityProfilerCallback(Callback):
         self.default_num_channels = int(default_num_channels)
         self.profile_cpu = bool(profile_cpu)
         self._has_profiled = False
+        self._has_reset_train_peak = False
         self._train_peak_gpu_alloc_bytes = 0
         self._train_peak_gpu_reserved_bytes = 0
 
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Profiles model complexity once at the start of training."""
+        self._has_reset_train_peak = False
         self._compute_complexity_metrics(trainer, pl_module)
 
     def on_validation_start(
@@ -157,13 +159,14 @@ class ComplexityProfilerCallback(Callback):
     def on_train_epoch_start(
         self, trainer: Trainer, pl_module: LightningModule
     ) -> None:
-        """Resets CUDA peak memory stats at the beginning of epoch 0."""
+        """Resets CUDA peak memory stats once on the first training epoch of a fit."""
         if (
-            trainer.current_epoch == 0
+            not self._has_reset_train_peak
             and torch.cuda.is_available()
             and pl_module.device.type == "cuda"
         ):
             torch.cuda.reset_peak_memory_stats(pl_module.device)
+            self._has_reset_train_peak = True
 
     def on_train_epoch_end(
         self, trainer: Trainer, pl_module: LightningModule

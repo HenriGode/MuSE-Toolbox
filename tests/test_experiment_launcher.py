@@ -16,6 +16,7 @@ from muse_toolbox.utils.launch_utils import (
     parse_nvidia_smi_output,
     parse_slurm_sinfo_output,
     parse_slurm_squeue_output,
+    resolve_resume_specs,
     resolve_run_specs,
 )
 
@@ -347,3 +348,185 @@ def test_slurm_status_parsing_deduplication_and_queue_classification() -> None:
     assert "Self-blocked/held (not competing): 2 entry(ies) / 31 task(s) / 31 task-GPU(s)" in report
     assert "Your jobs (rofo6708):" in report
     assert "j3_ctx15" in report
+
+
+def test_resolve_resume_specs_skips_empty_crash_dir_and_guards_completed() -> None:
+    """Verify resume discovery skips crash dirs, resolves symlinks, and guards completed runs."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        model_dir = tmp_path / "ami_8ch_logmel+csipd_fur4_transformer_early_causal_ctx15"
+        crash_dir = model_dir / "2026-12-27_08-22-47"
+        crash_dir.mkdir(parents=True)
+
+        valid_dir = model_dir / "2026-12-30_10-31-38"
+        ckpt_dir = valid_dir / "checkpoints"
+        hydra_dir = valid_dir / "logging" / ".hydra"
+        wandb_dir = valid_dir / "logging" / "wandb" / "run-20261230_103140-qimgtt7b"
+        ckpt_dir.mkdir(parents=True)
+        hydra_dir.mkdir(parents=True)
+        wandb_dir.mkdir(parents=True)
+        (ckpt_dir / "last.ckpt").write_bytes(b"mock")
+        (hydra_dir / "overrides.yaml").write_text(
+            "\n".join(
+                [
+                    "- +experiments/source_counting/journal3_transformer/cornells_baselines_causalized_ctx15_sub1=04_ami_8ch_logmel_csipd_fur4_early_causal_ctx15_sub1",
+                    "- dataset.num_workers=4",
+                    "- trainer.devices=[0]",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        symlink_dir = tmp_path / "symlink_to_valid"
+        symlink_dir.symlink_to(valid_dir)
+
+        specs = resolve_resume_specs(inputs=[model_dir], project_root=PROJECT_ROOT)
+        assert len(specs) == 1
+        spec = specs[0]
+        assert spec.resume_run_dir == valid_dir.resolve().as_posix()
+        assert spec.resume_ckpt_path == (ckpt_dir / "last.ckpt").resolve().as_posix()
+        assert spec.min_vram_gb == 10.0
+        assert f'hydra.run.dir="{valid_dir.resolve().as_posix()}"' in spec.hydra_args
+        assert f'resume_ckpt="{(ckpt_dir / "last.ckpt").resolve().as_posix()}"' in spec.hydra_args
+        assert "train=True" in spec.hydra_args
+        assert '++logger.id="qimgtt7b"' in spec.hydra_args
+        assert '++logger.resume="allow"' in spec.hydra_args
+        assert not any(a.startswith("dataset.num_workers=") for a in spec.hydra_args)
+
+        # Symlink input must canonicalize to the exact same resolved path
+        sym_specs = resolve_resume_specs(inputs=[symlink_dir], project_root=PROJECT_ROOT)
+        assert sym_specs[0].resume_run_dir == valid_dir.resolve().as_posix()
+
+        # Mark run completed -> blocked by default, skipped with skip_completed, allowed with force
+        results_csv = valid_dir / "test" / "results" / "test_metrics_summary.csv"
+        results_csv.parent.mkdir(parents=True)
+        results_csv.write_text("metric,value\n", encoding="utf-8")
+
+        _assert_raises(
+            ValueError,
+            "already appears completed",
+            lambda: resolve_resume_specs(inputs=[valid_dir], project_root=PROJECT_ROOT),
+        )
+        _assert_raises(
+            ValueError,
+            "No unfinished run directories",
+            lambda: resolve_resume_specs(
+                inputs=[valid_dir], project_root=PROJECT_ROOT, skip_completed=True
+            ),
+        )
+        forced_specs = resolve_resume_specs(
+            inputs=[valid_dir], project_root=PROJECT_ROOT, force=True
+        )
+        assert len(forced_specs) == 1
+
+
+def test_lightning_checkpoint_resume_preserves_early_stopping_and_lr_scheduler() -> None:
+    """Verify resuming from last.ckpt with matching dirpath matches uninterrupted training."""
+    import tempfile
+    import torch
+    from lightning.pytorch import LightningModule, Trainer
+    from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+    from torch.utils.data import DataLoader, TensorDataset
+
+    class _DummyModel(LightningModule):
+        def __init__(self, val_losses: list[float]) -> None:
+            super().__init__()
+            self.layer = torch.nn.Linear(4, 1)
+            self.val_losses = val_losses
+
+        def training_step(self, batch: tuple[torch.Tensor, ...], batch_idx: int) -> torch.Tensor:
+            x, y = batch
+            return torch.nn.functional.mse_loss(self.layer(x), y)
+
+        def validation_step(self, batch: tuple[torch.Tensor, ...], batch_idx: int) -> None:
+            loss_val = self.val_losses[min(self.current_epoch, len(self.val_losses) - 1)]
+            self.log("val/loss", torch.tensor(loss_val, device=self.device))
+
+        def configure_optimizers(self) -> dict[str, object]:
+            opt = torch.optim.AdamW(self.parameters(), lr=1e-2)
+            sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                opt, mode="min", factor=0.5, patience=1
+            )
+            return {
+                "optimizer": opt,
+                "lr_scheduler": {"scheduler": sched, "monitor": "val/loss"},
+            }
+
+    torch.manual_seed(0)
+    ds = TensorDataset(torch.randn(8, 4), torch.randn(8, 1))
+    # Best occurs at epoch 0 so epoch 1's checkpoint already records best=0.5 in both
+    # EarlyStopping and ReduceLROnPlateau (Lightning saves last.ckpt before stepping
+    # ReduceLROnPlateau on the final completed epoch, leaving num_bad_epochs 1 behind).
+    val_losses = [0.5, 0.7, 0.8, 0.9]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Uninterrupted 4 epochs
+        full_dir = Path(tmp) / "full"
+        full_ckpt = ModelCheckpoint(
+            dirpath=str(full_dir), monitor="val/loss", save_top_k=2, save_last=True, mode="min"
+        )
+        full_es = EarlyStopping(monitor="val/loss", patience=3, mode="min")
+        full_model = _DummyModel(val_losses)
+        full_trainer = Trainer(
+            max_epochs=4,
+            accelerator="cpu",
+            logger=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+            callbacks=[full_ckpt, full_es],
+        )
+        full_trainer.fit(
+            full_model,
+            train_dataloaders=DataLoader(ds, batch_size=4, shuffle=False),
+            val_dataloaders=DataLoader(ds, batch_size=4, shuffle=False),
+        )
+
+        # Interrupted at epoch 2, resumed to epoch 4 using the exact same dirpath
+        res_dir = Path(tmp) / "resumed"
+        es_a = EarlyStopping(monitor="val/loss", patience=3, mode="min")
+        ckpt_a = ModelCheckpoint(
+            dirpath=str(res_dir), monitor="val/loss", save_top_k=2, save_last=True, mode="min"
+        )
+        tr_a = Trainer(
+            max_epochs=2,
+            accelerator="cpu",
+            logger=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+            callbacks=[ckpt_a, es_a],
+        )
+        tr_a.fit(
+            _DummyModel(val_losses),
+            train_dataloaders=DataLoader(ds, batch_size=4, shuffle=False),
+            val_dataloaders=DataLoader(ds, batch_size=4, shuffle=False),
+        )
+
+        es_b = EarlyStopping(monitor="val/loss", patience=3, mode="min")
+        ckpt_b = ModelCheckpoint(
+            dirpath=str(res_dir), monitor="val/loss", save_top_k=2, save_last=True, mode="min"
+        )
+        tr_b = Trainer(
+            max_epochs=4,
+            accelerator="cpu",
+            logger=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+            callbacks=[ckpt_b, es_b],
+        )
+        tr_b.fit(
+            _DummyModel(val_losses),
+            train_dataloaders=DataLoader(ds, batch_size=4, shuffle=False),
+            val_dataloaders=DataLoader(ds, batch_size=4, shuffle=False),
+            ckpt_path=str(res_dir / "last.ckpt"),
+        )
+
+        assert es_b.wait_count == full_es.wait_count == 3
+        assert torch.isclose(es_b.best_score, full_es.best_score)
+        assert Path(ckpt_b.best_model_path).name == Path(full_ckpt.best_model_path).name
+        assert torch.isclose(ckpt_b.best_model_score, full_ckpt.best_model_score)
+        full_sched = full_trainer.lr_scheduler_configs[0].scheduler
+        res_sched = tr_b.lr_scheduler_configs[0].scheduler
+        assert res_sched.best == full_sched.best
+        assert tr_b.optimizers[0].param_groups[0]["lr"] == full_trainer.optimizers[0].param_groups[0]["lr"] == 0.005

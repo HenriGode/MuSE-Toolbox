@@ -19,6 +19,7 @@ from muse_toolbox.utils.launch_utils import (
     parse_nvidia_smi_output,
     parse_slurm_sinfo_output,
     parse_slurm_squeue_output,
+    resolve_resume_specs,
     resolve_run_specs,
 )
 
@@ -42,7 +43,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["validate", "plan-gpus", "print-gpus", "print-slurm"],
+        choices=[
+            "validate",
+            "plan-gpus",
+            "print-gpus",
+            "print-slurm",
+            "validate-resume",
+            "plan-gpus-resume",
+        ],
         required=True,
         help="Execution mode.",
     )
@@ -73,6 +81,26 @@ def _build_parser() -> argparse.ArgumentParser:
         "--smoke-exp",
         default="J3_smoke_test",
         help="Experiment/WandB project name used with --smoke.",
+    )
+    parser.add_argument(
+        "--ckpt-name",
+        default="last.ckpt",
+        help="Checkpoint filename to load in resume modes (default: last.ckpt).",
+    )
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Skip training and run best-checkpoint validation/testing in resume modes.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow resuming/re-evaluating runs that already have test_metrics_summary.csv.",
+    )
+    parser.add_argument(
+        "--skip-completed",
+        action="store_true",
+        help="Skip runs that already have test_metrics_summary.csv in resume modes.",
     )
     parser.add_argument(
         "--gpu-csv",
@@ -177,7 +205,19 @@ def main(argv: list[str] | None = None) -> int:
         if not args.inputs:
             parser.error("--inputs is required for validate and plan-gpus modes.")
 
-        runs = _specs_from_inputs(args)
+        is_resume = args.mode in {"validate-resume", "plan-gpus-resume"}
+        if is_resume:
+            runs = resolve_resume_specs(
+                inputs=args.inputs,
+                project_root=args.project_root,
+                ckpt_name=str(args.ckpt_name),
+                eval_only=bool(args.eval_only),
+                force=bool(args.force),
+                skip_completed=bool(args.skip_completed),
+                extra_overrides=args.override,
+            )
+        else:
+            runs = _specs_from_inputs(args)
         payload: dict[str, Any] = {
             "runs": [
                 {
@@ -188,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
             ]
         }
 
-        if args.mode == "plan-gpus":
+        if args.mode in {"plan-gpus", "plan-gpus-resume"}:
             gpus = parse_nvidia_smi_output(
                 _read_text_arg(args.gpu_csv), _read_text_arg(args.apps_csv)
             )

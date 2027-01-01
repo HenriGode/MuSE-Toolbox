@@ -12,7 +12,7 @@ from typing import Any
 
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from muse_toolbox.utils.format_utils import register_hydra_resolvers
 
@@ -44,6 +44,8 @@ class RunSpec:
     min_ram_gb: float
     slurm_time: str | None
     hydra_args: list[str] = field(default_factory=list)
+    resume_run_dir: str | None = None
+    resume_ckpt_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes the run specification into a JSON-compatible dictionary.
@@ -317,6 +319,410 @@ def resolve_run_specs(
         else:
             os.environ["PROJECT_ROOT"] = prev_project_root
 
+    return resolved_specs
+
+
+_RESUME_MANAGED_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "dataset.num_workers",
+        "trainer.devices",
+        "hydra.run.dir",
+        "resume_ckpt",
+        "ckpt_path",
+        "train",
+        "logger.id",
+        "logger.resume",
+    }
+)
+_WANDB_RUN_DIR_RE = re.compile(r"^run-\d{8}_\d{6}-([A-Za-z0-9]+)$")
+_SUB_SUFFIX_RE = re.compile(r"_sub(\d+)$")
+
+
+def _extract_override_key(override: str) -> str:
+    """Extracts the normalized dotted key from a Hydra override string."""
+    lhs = override.split("=", 1)[0].strip()
+    return lhs.lstrip("+~")
+
+
+def _find_latest_valid_run_subdir(
+    model_dir: Path, ckpt_name: str
+) -> Path | None:
+    """Returns the latest timestamp run subdirectory containing a usable checkpoint."""
+    subdirs = sorted(
+        [p for p in model_dir.iterdir() if p.is_dir()],
+        key=lambda p: p.name,
+    )
+    candidates: list[Path] = []
+    for sub in subdirs:
+        ckpt_dir = sub / "checkpoints"
+        if not ckpt_dir.is_dir():
+            continue
+        if (ckpt_dir / ckpt_name).is_file():
+            candidates.append(sub)
+        elif ckpt_name != "last.ckpt" and any(ckpt_dir.glob("*.ckpt")):
+            candidates.append(sub)
+    return candidates[-1] if candidates else None
+
+
+def collect_resume_run_dirs(
+    inputs: list[str | Path],
+    project_root: Path,
+    ckpt_name: str = "last.ckpt",
+) -> list[tuple[Path, Path | None]]:
+    """Resolves CLI resume targets into canonical ``(run_dir, explicit_ckpt)`` pairs.
+
+    Supports three input forms:
+    1. Direct ``.ckpt`` file path.
+    2. Concrete timestamped run directory (contains ``checkpoints/`` or ``logging/.hydra/``).
+    3. Model parent directory containing timestamped run subdirectories (picks the
+       latest subdirectory containing a valid checkpoint, skipping empty crash dirs).
+
+    Paths are canonicalized via ``Path.resolve()`` so symlinks such as
+    ``/dss/work -> /fs/dss/work`` match Lightning's saved ``ModelCheckpoint.dirpath``.
+
+    Args:
+        inputs: List of checkpoint files, run directories, or model parent directories.
+        project_root: Repository root directory for resolving relative paths.
+        ckpt_name: Expected checkpoint filename inside ``checkpoints/``.
+
+    Returns:
+        list[tuple[Path, Path | None]]: Deduplicated ``(run_dir, explicit_ckpt)`` pairs.
+
+    Raises:
+        FileNotFoundError: If an input path does not exist or contains no valid checkpoint.
+        ValueError: If an input file is not a ``.ckpt`` file or no targets resolve.
+    """
+    root_resolved = project_root.resolve()
+    collected: list[tuple[Path, Path | None]] = []
+    seen_dirs: set[Path] = set()
+
+    for raw in inputs:
+        resolved = _resolve_input_path(raw, root_resolved)
+        if not resolved.exists():
+            raise FileNotFoundError(f"Resume target not found: {raw}")
+
+        explicit_ckpt: Path | None = None
+        if resolved.is_file():
+            if resolved.suffix != ".ckpt":
+                raise ValueError(
+                    f"Expected a .ckpt file or run/model directory, got: {resolved}"
+                )
+            explicit_ckpt = resolved
+            run_dir = (
+                resolved.parent.parent
+                if resolved.parent.name == "checkpoints"
+                else resolved.parent
+            )
+        elif (resolved / "checkpoints").is_dir() or (
+            resolved / "logging" / ".hydra"
+        ).is_dir():
+            run_dir = resolved
+        else:
+            latest = _find_latest_valid_run_subdir(resolved, ckpt_name=ckpt_name)
+            if latest is None:
+                raise FileNotFoundError(
+                    f"No valid run subdirectory with checkpoints/{ckpt_name} found in: {resolved}"
+                )
+            run_dir = latest.resolve()
+
+        if run_dir in seen_dirs:
+            log.warning("Skipping duplicate resume target for run dir: %s", run_dir)
+            continue
+        seen_dirs.add(run_dir)
+        collected.append((run_dir, explicit_ckpt))
+
+    if not collected:
+        raise ValueError("No valid resume targets found in the provided inputs.")
+    return collected
+
+
+def _detect_wandb_run_id(run_dir: Path) -> str | None:
+    """Detects the existing W&B run ID stored inside ``<run_dir>/logging/wandb``."""
+    wandb_dir = run_dir / "logging" / "wandb"
+    if not wandb_dir.is_dir():
+        return None
+
+    latest_link = wandb_dir / "latest-run"
+    if latest_link.exists():
+        match = _WANDB_RUN_DIR_RE.match(latest_link.resolve().name)
+        if match:
+            return match.group(1)
+
+    matched_ids: list[tuple[str, str]] = []
+    for entry in sorted(wandb_dir.glob("run-*-*"), key=lambda p: p.name):
+        match = _WANDB_RUN_DIR_RE.match(entry.name)
+        if match:
+            matched_ids.append((entry.name, match.group(1)))
+    return matched_ids[-1][1] if matched_ids else None
+
+
+def _remap_renamed_experiment_override(
+    override: str, project_root: Path
+) -> str:
+    """Handles experiment YAMLs renamed by trailing ``_subN`` suffix."""
+    if not override.startswith("+experiments/") or "=" not in override:
+        return override
+    lhs, rhs = override.split("=", 1)
+    group_rel = lhs[1:].strip()
+    stem = rhs.strip().strip('"').strip("'")
+    orig_yaml = project_root / group_rel / f"{stem}.yaml"
+    if orig_yaml.is_file():
+        return override
+
+    parent_match = _SUB_SUFFIX_RE.search(Path(group_rel).name)
+    stem_match = _SUB_SUFFIX_RE.search(stem)
+    if parent_match and stem_match and parent_match.group(1) != stem_match.group(1):
+        new_stem = _SUB_SUFFIX_RE.sub(f"_sub{parent_match.group(1)}", stem)
+        remapped_yaml = project_root / group_rel / f"{new_stem}.yaml"
+        if remapped_yaml.is_file():
+            remapped = f"{lhs}={new_stem}"
+            log.warning(
+                "Experiment YAML '%s' was not found; remapped to '%s'.",
+                override,
+                remapped,
+            )
+            return remapped
+    return override
+
+
+def _load_clean_saved_overrides(run_dir: Path, project_root: Path) -> list[str]:
+    """Loads saved Hydra overrides for ``run_dir`` and strips resume-managed keys."""
+    hydra_dir = run_dir / "logging" / ".hydra"
+    initial_path = hydra_dir / "overrides_initial.yaml"
+    default_path = hydra_dir / "overrides.yaml"
+    overrides_path = initial_path if initial_path.is_file() else default_path
+    if not overrides_path.is_file():
+        raise FileNotFoundError(
+            f"Saved Hydra overrides not found in {hydra_dir} (expected overrides.yaml)."
+        )
+
+    raw_overrides = OmegaConf.load(overrides_path)
+    if raw_overrides is None:
+        return []
+
+    cleaned: list[str] = []
+    for item in list(raw_overrides):
+        ov_str = str(item).strip()
+        if not ov_str:
+            continue
+        key = _extract_override_key(ov_str)
+        if key in _RESUME_MANAGED_OVERRIDE_KEYS:
+            continue
+        cleaned.append(_remap_renamed_experiment_override(ov_str, project_root))
+    return cleaned
+
+
+def _resolve_best_or_selected_ckpt(
+    run_dir: Path,
+    explicit_ckpt: Path | None,
+    ckpt_name: str,
+    eval_only: bool,
+) -> Path:
+    """Resolves the exact checkpoint file to use for training resume or eval-only mode."""
+    if explicit_ckpt is not None:
+        resolved = explicit_ckpt.resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Explicit checkpoint not found: {resolved}")
+        return resolved
+
+    ckpt_dir = run_dir / "checkpoints"
+    target = (ckpt_dir / ckpt_name).resolve()
+    if not eval_only:
+        if not target.is_file():
+            raise FileNotFoundError(
+                f"Resume checkpoint not found: {target}"
+            )
+        return target
+
+    if ckpt_name != "last.ckpt" and target.is_file():
+        return target
+
+    last_ckpt = ckpt_dir / "last.ckpt"
+    if last_ckpt.is_file():
+        import torch
+
+        ckpt_meta = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+        callbacks_state = ckpt_meta.get("callbacks", {})
+        if isinstance(callbacks_state, dict):
+            for cb_key, cb_state in callbacks_state.items():
+                if "ModelCheckpoint" in str(cb_key) and isinstance(cb_state, dict):
+                    best_raw = cb_state.get("best_model_path")
+                    if isinstance(best_raw, str) and best_raw.strip():
+                        best_cand = Path(best_raw)
+                        if best_cand.is_file():
+                            return best_cand.resolve()
+                        local_cand = ckpt_dir / best_cand.name
+                        if local_cand.is_file():
+                            return local_cand.resolve()
+
+    epoch_ckpts = sorted(ckpt_dir.glob("epoch=*.ckpt")) if ckpt_dir.is_dir() else []
+    if epoch_ckpts:
+        return epoch_ckpts[-1].resolve()
+    if not target.is_file():
+        raise FileNotFoundError(
+            f"No usable checkpoint found for eval-only mode in: {ckpt_dir}"
+        )
+    return target
+
+
+def resolve_resume_specs(
+    inputs: list[str | Path],
+    project_root: Path,
+    ckpt_name: str = "last.ckpt",
+    eval_only: bool = False,
+    force: bool = False,
+    skip_completed: bool = False,
+    extra_overrides: list[str] | None = None,
+) -> list[RunSpec]:
+    """Resolves existing interrupted run directories into resumable ``RunSpec`` entries.
+
+    Reloads saved Hydra overrides from ``logging/.hydra/``, pins ``hydra.run.dir`` to the
+    canonical resolved run directory (preserving exact ``ModelCheckpoint.dirpath`` match
+    across symlinks), attaches ``resume_ckpt`` (or ``train=False`` + ``ckpt_path`` for
+    ``eval_only``), and resumes the existing W&B run ID when available.
+
+    Args:
+        inputs: Checkpoint paths, timestamped run dirs, or model parent dirs.
+        project_root: Repository root containing ``configs/`` and ``experiments/``.
+        ckpt_name: Checkpoint filename to resume from (default ``"last.ckpt"``).
+        eval_only: If ``True``, skips training and runs best-checkpoint validation/testing.
+        force: If ``True``, allows resuming/re-evaluating runs with existing test metrics.
+        skip_completed: If ``True``, skips runs with existing test metrics instead of raising.
+        extra_overrides: Additional Hydra overrides appended to every resumed run.
+
+    Returns:
+        list[RunSpec]: Resolved specifications ready for Slurm or GPU-queue dispatch.
+
+    Raises:
+        ValueError: If a target is already completed (without ``force``/``skip_completed``)
+            or if zero unfinished run directories remain.
+    """
+    root_resolved = project_root.resolve()
+    config_dir = root_resolved / "configs"
+    targets = collect_resume_run_dirs(inputs, root_resolved, ckpt_name=ckpt_name)
+
+    prev_project_root = os.environ.get("PROJECT_ROOT")
+    os.environ["PROJECT_ROOT"] = str(root_resolved)
+    register_hydra_resolvers()
+
+    extra_list = list(extra_overrides or [])
+    user_sets_logger_id = any(
+        _extract_override_key(ov) == "logger.id" for ov in extra_list
+    )
+
+    resolved_specs: list[RunSpec] = []
+    try:
+        GlobalHydra.instance().clear()
+        with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+            for run_dir, explicit_ckpt in targets:
+                metrics_csv = run_dir / "test" / "results" / "test_metrics_summary.csv"
+                if metrics_csv.is_file():
+                    if skip_completed:
+                        log.info(
+                            "Skipping completed run (found %s): %s",
+                            metrics_csv.name,
+                            run_dir,
+                        )
+                        continue
+                    if not force:
+                        raise ValueError(
+                            f"Run already appears completed ({metrics_csv} exists). "
+                            "Pass --force to re-run or --skip-completed to skip it."
+                        )
+
+                ckpt_path = _resolve_best_or_selected_ckpt(
+                    run_dir=run_dir,
+                    explicit_ckpt=explicit_ckpt,
+                    ckpt_name=ckpt_name,
+                    eval_only=eval_only,
+                )
+                base_overrides = _load_clean_saved_overrides(run_dir, root_resolved)
+                compose_args = [*base_overrides, *extra_list]
+                cfg: DictConfig = compose(config_name="default", overrides=compose_args)
+
+                logger_cfg = cfg.get("logger")
+                run_name = (
+                    str(logger_cfg.get("name", run_dir.parent.name))
+                    if logger_cfg is not None
+                    else run_dir.parent.name
+                )
+                dataset_cfg = cfg.get("dataset")
+                dataset_dir_name = (
+                    str(
+                        dataset_cfg.get("precomputed_id")
+                        or dataset_cfg.get("id")
+                        or "unknown"
+                    )
+                    if dataset_cfg is not None
+                    else "unknown"
+                )
+                resources_cfg = cfg.get("resources")
+                min_vram_gb = (
+                    float(resources_cfg.get("min_vram_gb", 8.0))
+                    if resources_cfg is not None
+                    else 8.0
+                )
+                min_ram_gb = (
+                    float(resources_cfg.get("min_ram_gb", 32.0))
+                    if resources_cfg is not None
+                    else 32.0
+                )
+                slurm_time = (
+                    _extract_optional_str(resources_cfg.get("slurm_time"))
+                    if resources_cfg is not None
+                    else None
+                )
+
+                run_args = [
+                    *base_overrides,
+                    *extra_list,
+                    f'hydra.run.dir="{run_dir.as_posix()}"',
+                ]
+                if eval_only:
+                    run_args.extend(
+                        ["train=False", f'ckpt_path="{ckpt_path.as_posix()}"']
+                    )
+                else:
+                    run_args.extend(
+                        ["train=True", f'resume_ckpt="{ckpt_path.as_posix()}"']
+                    )
+
+                if not user_sets_logger_id:
+                    wandb_id = _detect_wandb_run_id(run_dir)
+                    if wandb_id is not None:
+                        run_args.extend(
+                            [f'++logger.id="{wandb_id}"', '++logger.resume="allow"']
+                        )
+
+                try:
+                    display_path = run_dir.relative_to(root_resolved).as_posix()
+                except ValueError:
+                    display_path = run_dir.as_posix()
+
+                resolved_specs.append(
+                    RunSpec(
+                        yaml_rel_path=display_path,
+                        stem=f"{run_name}_{run_dir.name}",
+                        run_name=run_name,
+                        experiment_name=str(cfg.get("experiment_name", "default_exp")),
+                        dataset_dir_name=dataset_dir_name,
+                        min_vram_gb=min_vram_gb,
+                        min_ram_gb=min_ram_gb,
+                        slurm_time=slurm_time,
+                        hydra_args=run_args,
+                        resume_run_dir=run_dir.as_posix(),
+                        resume_ckpt_path=ckpt_path.as_posix(),
+                    )
+                )
+    finally:
+        GlobalHydra.instance().clear()
+        if prev_project_root is None:
+            os.environ.pop("PROJECT_ROOT", None)
+        else:
+            os.environ["PROJECT_ROOT"] = prev_project_root
+
+    if not resolved_specs:
+        raise ValueError("No unfinished run directories left to resume.")
     return resolved_specs
 
 

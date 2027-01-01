@@ -98,5 +98,5 @@ echo "==========================================================================
 nvidia-smi -L || true
 echo ""
 
-# shellcheck disable=SC2086
-exec "${PYTHON_BIN}" scripts/main.py ${TASK_OVERRIDES} trainer.devices=[0]
+eval "TASK_ARGS=(${TASK_OVERRIDES})"
+exec "${PYTHON_BIN}" scripts/main.py "${TASK_ARGS[@]}" trainer.devices=[0]
